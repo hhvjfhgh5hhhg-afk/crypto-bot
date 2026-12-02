@@ -5,6 +5,8 @@ from flask import Flask
 from threading import Thread
 import os
 import math
+import random
+import re
 
 # ==================== 🔑 تنظیمات امنیتی ====================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -15,7 +17,7 @@ app = Flask('')
 
 @app.route('/')
 def home():
-    return "🚀 Crypto AI Pro Bot is Live 24/7!"
+    return "🚀 Crypto AI Pro Mentor is Live 24/7!"
 
 def run():
     port = int(os.environ.get("PORT", 8080))
@@ -30,7 +32,17 @@ keep_alive()
 # ==================== 🤖 راه‌اندازی ربات ====================
 bot = telebot.TeleBot(BOT_TOKEN)
 
-# مسدودسازی غریبه‌ها (پیام‌ها و دکمه‌ها)
+# حافظه چت دستیار (نگه‌داری ۵ مکالمه آخر)
+chat_memory = []
+
+SYSTEM_PROMPT = (
+    "شما یک دستیار هوشمند و ارشد معاملاتی (Senior Crypto Trader & Price Action Mentor) هستید. "
+    "نام شما 'دستیار هوشمند کریپتو' است. بسیار مسلط، واقع‌بین، علمی و با لحنی حرفه‌ای اما صمیمی پاسخ می‌دهید. "
+    "در مورد مفاهیم تکنیکال، مدیریت ریسک و سرمایه، روانشناسی ترید و اقتصاد کلان پاسخ‌های کاربردی و بدون حاشیه می‌دهید. "
+    "از استفاده از کاراکترهای مارک‌داون مانند ** یا ### به شدت خودداری کنید و از ایموجی‌های منظم و فاصله‌بندی زیبا استفاده کنید."
+)
+
+# مسدودسازی افراد غریبه
 @bot.message_handler(func=lambda m: m.from_user.id != ADMIN_ID)
 def block_message(m):
     bot.reply_to(m, "⛔ این ربات شخصی است و دسترسی عمومی ندارد.")
@@ -77,25 +89,19 @@ def calculate_bollinger(closes, period=20, std_dev=2):
     sma = sum(slice_data) / period
     variance = sum((x - sma) ** 2 for x in slice_data) / period
     std = math.sqrt(variance)
-    upper = sma + (std * std_dev)
-    lower = sma - (std * std_dev)
-    return round(upper, 4), round(sma, 4), round(lower, 4)
+    return round(sma + (std * std_dev), 4), round(sma, 4), round(sma - (std * std_dev), 4)
 
 def calculate_macd(closes):
     if len(closes) < 35:
         return 0, 0, 0
     ema12 = calculate_ema_series(closes, 12)
     ema26 = calculate_ema_series(closes, 26)
-    
-    # همگام‌سازی طول سری‌ها
     min_len = min(len(ema12), len(ema26))
     macd_line = [ema12[-min_len + i] - ema26[-min_len + i] for i in range(min_len)]
-    
     signal_series = calculate_ema_series(macd_line, 9)
     macd_val = macd_line[-1]
     signal_val = signal_series[-1]
-    hist = macd_val - signal_val
-    return round(macd_val, 4), round(signal_val, 4), round(hist, 4)
+    return round(macd_val, 4), round(signal_val, 4), round(macd_val - signal_val, 4)
 
 def calculate_atr(highs, lows, closes, period=14):
     if len(closes) < period + 1:
@@ -127,7 +133,6 @@ def get_technical_data(symbol):
         closes = [float(k[4]) for k in res]
         highs = [float(k[2]) for k in res]
         lows = [float(k[3]) for k in res]
-        volumes = [float(k[5]) for k in res]
 
         bb_up, bb_mid, bb_low = calculate_bollinger(closes, 20, 2)
         macd, macd_sig, macd_hist = calculate_macd(closes)
@@ -148,109 +153,127 @@ def get_technical_data(symbol):
             "macd_hist": macd_hist,
             "atr": calculate_atr(highs, lows, closes),
             "support": min(lows[-24:]),
-            "resistance": max(highs[-24:]),
-            "vol_24h": round(sum(volumes[-24:]), 2)
+            "resistance": max(highs[-24:])
         }
     except Exception as e:
         print(f"Data Fetch Error: {e}")
         return None
 
-# ==================== 🧠 هوش مصنوعی ارشد تریدینگ ====================
-def ask_ai(prompt):
-    try:
-        url = "https://text.pollinations.ai/"
-        payload = {"messages": [{"role": "user", "content": prompt}]}
-        res = requests.post(url, json=payload, timeout=40)
-        # پاکسازی مارک‌داون اضافی برای زیبایی در تلگرام
-        clean_text = res.text.replace("**", "").replace("###", "").replace("##", "")
-        return clean_text
-    except Exception:
-        return "⚠️ در حال حاضر ارتباط با موتور هوش مصنوعی برقرار نشد، مجدداً تلاش کنید."
+# ==================== 🧠 موتور هوش مصنوعی با قابلیت چرخش مدل ====================
+def query_ai_models(messages):
+    models = ["openai", "mistral", "qwen", "deepseek"]
+    url = "https://text.pollinations.ai/"
+    
+    for model_name in models:
+        try:
+            payload = {
+                "messages": messages,
+                "model": model_name,
+                "seed": random.randint(1000, 99999)
+            }
+            res = requests.post(url, json=payload, timeout=25)
+            text = res.text
+            
+            # بررسی اینکه پاسخ معتبر باشد و محدودیت نداده باشد
+            if res.status_code == 200 and "Free limit reached" not in text and len(text.strip()) > 5:
+                clean = text.replace("**", "").replace("###", "").replace("##", "")
+                return clean
+        except Exception:
+            continue
+            
+    return "⏳ سرور هوش مصنوعی لحظاتی ترافیک بالایی دارد. لطفاً ۲۰ ثانیه دیگر دوباره پیام دهید."
+
+def ask_chat_ai(user_text):
+    global chat_memory
+    chat_memory.append({"role": "user", "content": user_text})
+    if len(chat_memory) > 8:
+        chat_memory = chat_memory[-8:]
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + chat_memory
+    reply = query_ai_models(messages)
+    
+    chat_memory.append({"role": "assistant", "content": reply})
+    return reply
 
 def generate_pro_analysis(d):
     prompt = f"""
-تو یک تحلیل‌گر ارشد و تریدر سبک پرایس‌اکشن و کمیتی (Quantitative) هستی.
-داده‌های تکنیکال ۱ ساعته برای {d['symbol']} به این شرح است:
+داده‌های تکنیکال ۱ ساعته برای {d['symbol']}:
+قیمت: ${d['price']} | تغییر: {d['change_24h']}% | RSI: {d['rsi']}
+EMA20: {d['ema20']} | EMA50: {d['ema50']} | EMA200: {d['ema200']}
+باندهای بولینگر: سقف={d['bb_upper']} | میانه={d['bb_middle']} | کف={d['bb_lower']}
+مکدی: خط={d['macd']} | سیگنال={d['macd_signal']} | هیستوگرام={d['macd_hist']}
+ATR: ${d['atr']} | حمایت: ${d['support']} | مقاومت: ${d['resistance']}
 
-- قیمت لحظه‌ای: ${d['price']} (تغییر ۲۴ ساعته: {d['change_24h']}%)
-- شاخص RSI(14): {d['rsi']}
-- میانگین‌های متحرک: EMA20={d['ema20']} | EMA50={d['ema50']} | EMA200={d['ema200']}
-- باندهای بولینگر: سقف={d['bb_upper']} | میانه={d['bb_middle']} | کف={d['bb_lower']}
-- مکدی (MACD): خط={d['macd']} | سیگنال={d['macd_signal']} | هیستوگرام={d['macd_hist']}
-- شاخص نوسان ATR(14): ${d['atr']}
-- حمایت ۲۴ ساعته: ${d['support']}
-- مقاومت ۲۴ ساعته: ${d['resistance']}
-
-وظیفه تو: یک تحلیل فوق‌العاده دقیق، حرفه‌ای، واقع‌گرایانه و ساختاریافته به زبان فارسی بنویس شامل بخش‌های زیر:
-
-📊 ۱. وضعیت ساختار بازار و سنتیمنت:
-(توضیح کوتاه موقعیت قیمت نسبت به EMAها، باندهای بولینگر و قدرت روند)
-
-⚡ ۲. هم‌پوشانی اندیکاتورها (Confluence):
-(سیگنال ترکیبی RSI + MACD + مومنتوم)
-
-🎯 ۳. سناریوی معاملاتی با بالاترین شانس (Trade Setup):
-- نوع پوزیشن پیشنهادی: [Long 🟢 / Short 🔴 / صبر و نظاره ⚪]
-- ناحیه ورود بهینه (Entry Zone):
-- حد ضرر دقیق و منطقی (Stop Loss بر اساس ATR/حمایت/مقاومت):
-- تارگت ۱ (ریسک‌فری):
-- تارگت ۲ (اصلی):
-- نسبت سود به ریسک (Risk to Reward):
-
-🛡 ۴. نکته حیاتی مدیریت ریسک:
-(یک جمله درباره شرط بی‌اعتباری این تحلیل)
-
-لحن رسمی، قاطع و تمیز باشد. از عبارات مبهم بپرهیز.
+وظیفه: تحلیل تکنیکال دقیق فارسی شامل:
+📊 ۱. ساختار بازار و قدرت روند
+⚡ ۲. هم‌پوشانی اندیکاتورها (RSI + بولینگر + MACD)
+🎯 ۳. سناریوی معاملاتی (پوزیشن پیشنهادی، ورود بهینه، حد ضرر منطقی، تارگت ۱ و ۲، ریسک به ریوارد)
+🛡 ۴. نکته حیاتی مدیریت ریسک و شرط ابطال
 """
-    return ask_ai(prompt)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": prompt}
+    ]
+    return query_ai_models(messages)
 
 # ==================== 🎛 کیبوردهای شیشه‌ای مدرن ====================
 def main_menu_keyboard():
     markup = types.InlineKeyboardMarkup(row_width=3)
-    btn_btc = types.InlineKeyboardButton("🪙 بیت‌کوین (BTC)", callback_data="analyze_BTC")
-    btn_eth = types.InlineKeyboardButton("🔷 اتریوم (ETH)", callback_data="analyze_ETH")
-    btn_sol = types.InlineKeyboardButton("🟣 سولانا (SOL)", callback_data="analyze_SOL")
-    
-    btn_bnb = types.InlineKeyboardButton("🟡 بایننس (BNB)", callback_data="analyze_BNB")
-    btn_xrp = types.InlineKeyboardButton("🌐 ریپل (XRP)", callback_data="analyze_XRP")
-    btn_doge = types.InlineKeyboardButton("🐶 دوج‌کوین (DOGE)", callback_data="analyze_DOGE")
-    
-    btn_ada = types.InlineKeyboardButton("🔵 کاردانو (ADA)", callback_data="analyze_ADA")
-    btn_avax = types.InlineKeyboardButton("🔺 آوالانچ (AVAX)", callback_data="analyze_AVAX")
-    btn_near = types.InlineKeyboardButton("🟢 نیر (NEAR)", callback_data="analyze_NEAR")
-
-    markup.add(btn_btc, btn_eth, btn_sol)
-    markup.add(btn_bnb, btn_xrp, btn_doge)
-    markup.add(btn_ada, btn_avax, btn_near)
+    markup.add(
+        types.InlineKeyboardButton("🪙 بیت‌کوین", callback_data="analyze_BTC"),
+        types.InlineKeyboardButton("🔷 اتریوم", callback_data="analyze_ETH"),
+        types.InlineKeyboardButton("🟣 سولانا", callback_data="analyze_SOL")
+    )
+    markup.add(
+        types.InlineKeyboardButton("🟡 بایننس", callback_data="analyze_BNB"),
+        types.InlineKeyboardButton("🌐 ریپل", callback_data="analyze_XRP"),
+        types.InlineKeyboardButton("🐶 دوج‌کوین", callback_data="analyze_DOGE")
+    )
+    markup.add(
+        types.InlineKeyboardButton("🔵 کاردانو", callback_data="analyze_ADA"),
+        types.InlineKeyboardButton("🔺 آوالانچ", callback_data="analyze_AVAX"),
+        types.InlineKeyboardButton("🟢 نیر", callback_data="analyze_NEAR")
+    )
+    markup.add(
+        types.InlineKeyboardButton("🗑 پاکسازی حافظه چت", callback_data="clear_memory")
+    )
     return markup
 
 def action_keyboard(symbol):
     markup = types.InlineKeyboardMarkup(row_width=2)
-    btn_refresh = types.InlineKeyboardButton("🔄 تحلیل مجدد", callback_data=f"analyze_{symbol}")
-    btn_menu = types.InlineKeyboardButton("🏠 منوی ارزها", callback_data="menu_home")
-    markup.add(btn_refresh, btn_menu)
+    markup.add(
+        types.InlineKeyboardButton("🔄 تحلیل مجدد", callback_data=f"analyze_{symbol}"),
+        types.InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu_home")
+    )
     return markup
 
 # ==================== 📩 هندلرهای پیام و تعامل ====================
 @bot.message_handler(commands=['start', 'menu'])
 def send_welcome(message):
     welcome_text = (
-        "💎 سلام رئیس! به دستیار فوق‌هوشمند ترید خوش آمدید.\n\n"
-        "⚡ سرور ابری ۲۴ ساعته فعال و متصل به صرافی است.\n"
-        "یک ارز را از دکمه‌های زیر انتخاب کنید یا نماد دلخواهتان را تایپ کنید (مثلاً PEPE یا LINK):"
+        "💎 سلام رئیس! به دستیار اختصاصی تریدینگ و هوش مصنوعی خوش آمدید.\n\n"
+        "من دو قابلیت هم‌زمان دارم:\n"
+        "۱. برای تحلیل چارت: نام ارز را بفرستید یا از دکمه‌های زیر انتخاب کنید.\n"
+        "۲. برای مشاوره و گپ ترید: هر سوال یا ابهامی دارید را همین‌جا مثل یک چت معمولی بپرسید!"
     )
     bot.send_message(message.chat.id, welcome_text, reply_markup=main_menu_keyboard())
 
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
+    global chat_memory
     if call.data == "menu_home":
         bot.edit_message_text(
-            "💎 منوی اصلی تحلیل کریپتو:\nارز مورد نظر را انتخاب کنید:",
+            "💎 منوی اصلی تحلیل کریپتو:\nارز مورد نظر را انتخاب کنید یا سوالتان را بپرسید:",
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,
             reply_markup=main_menu_keyboard()
         )
         bot.answer_callback_query(call.id)
+        return
+
+    if call.data == "clear_memory":
+        chat_memory = []
+        bot.answer_callback_query(call.id, "🧹 حافظه چت پاکسازی شد.", show_alert=True)
         return
 
     if call.data.startswith("analyze_"):
@@ -259,12 +282,12 @@ def handle_callbacks(call):
         
         wait_msg = bot.send_message(
             call.message.chat.id,
-            f"⏳ در حال استخراج دیتای ۳۰۰ کندل، محاسبه اندیکاتورها (MACD, Bollinger, RSI, ATR) و پردازش با هوش مصنوعی برای {symbol}..."
+            f"⏳ در حال استخراج دیتای ۲۵۰ کندل، محاسبه اندیکاتورها و تحلیل هوشمند برای {symbol}..."
         )
         
         data = get_technical_data(symbol)
         if not data:
-            bot.edit_message_text(f"❌ نماد {symbol} در صرافی معتبر یافت نشد.", chat_id=call.message.chat.id, message_id=wait_msg.message_id)
+            bot.edit_message_text(f"❌ نماد {symbol} در صرافی یافت نشد.", chat_id=call.message.chat.id, message_id=wait_msg.message_id)
             return
             
         analysis = generate_pro_analysis(data)
@@ -277,33 +300,34 @@ def handle_callbacks(call):
             reply_markup=action_keyboard(symbol)
         )
 
+# تشخیص خودکار: تحلیل یا چت؟
 @bot.message_handler(func=lambda msg: True)
-def handle_custom_text(message):
-    symbol = message.text.strip().upper().replace("USDT", "")
-    wait_msg = bot.reply_to(
-        message,
-        f"⏳ در حال پردازش {symbol} با موتور کوانت و هوش مصنوعی..."
-    )
+def handle_all_messages(message):
+    text = message.text.strip()
     
-    data = get_technical_data(symbol)
-    if not data:
-        bot.edit_message_text(
-            f"❌ نماد '{symbol}' پیدا نشد. لطفاً نماد انگلیسی صحیح را ارسال کنید (مثلاً BTC یا ETH).",
-            chat_id=message.chat.id,
-            message_id=wait_msg.message_id
-        )
-        return
-
-    analysis = generate_pro_analysis(data)
-    final_reply = f"💎 تحلیل پیشرفته {data['symbol']} (تایم‌فریم 1H)\n\n{analysis}"
+    # اگر متن کاربر فقط یک کلمه انگلیسی ۲ تا ۷ حرفی باشد، به عنوان نماد ارزی بررسی کن
+    possible_symbol = re.sub(r'[^A-Za-z]', '', text).upper().replace("USDT", "")
     
-    bot.edit_message_text(
-        final_reply,
-        chat_id=message.chat.id,
-        message_id=wait_msg.message_id,
-        reply_markup=action_keyboard(symbol)
-    )
+    if len(text.split()) == 1 and 2 <= len(possible_symbol) <= 8 and not re.search(r'[\u0600-\u06FF]', text):
+        wait_msg = bot.reply_to(message, f"⏳ در حال استخراج دیتای {possible_symbol} و تحلیل تکنیکال...")
+        data = get_technical_data(possible_symbol)
+        if data:
+            analysis = generate_pro_analysis(data)
+            final_reply = f"💎 تحلیل پیشرفته {data['symbol']} (تایم‌فریم 1H)\n\n{analysis}"
+            bot.edit_message_text(
+                final_reply,
+                chat_id=message.chat.id,
+                message_id=wait_msg.message_id,
+                reply_markup=action_keyboard(possible_symbol)
+            )
+            return
+    
+    # اگر نماد نبود، یعنی کاربر دارد سوال می‌پرسد یا چت می‌کند:
+    bot.send_chat_action(message.chat.id, 'typing')
+    wait_msg = bot.reply_to(message, "💭 در حال اندیشیدن...")
+    reply = ask_chat_ai(text)
+    bot.edit_message_text(reply, chat_id=message.chat.id, message_id=wait_msg.message_id)
 
 # ==================== 🚀 استارت ربات ====================
-print("Pro Bot started successfully...")
+print("Pro Mentor Bot is running...")
 bot.infinity_polling(timeout=20, long_polling_timeout=10)
