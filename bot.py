@@ -69,13 +69,15 @@ def get_technical_data(symbol):
         }
     except Exception as e:
         return None
-
 def ask_ai(prompt):
-    encoded_prompt = urllib.parse.quote(prompt)
-    url = f"https://text.pollinations.ai/{encoded_prompt}"
-    headers = {"User-Agent": "Mozilla/5.0"}
-    response = requests.get(url, headers=headers, timeout=40)
-    return response.text
+    try:
+        url = "https://text.pollinations.ai/"
+        payload = {"messages": [{"role": "user", "content": prompt}]}
+        res = requests.post(url, json=payload, timeout=35)
+        return res.text
+    except Exception:
+        return "⚠️ در حال حاضر ارتباط با هوش مصنوعی برقرار نشد، مجدداً تلاش کنید."
+
 
 @bot.message_handler(commands=['start'])
 def start(message):
