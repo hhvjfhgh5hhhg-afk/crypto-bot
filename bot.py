@@ -98,18 +98,15 @@ def calculate_atr(highs, lows, closes, period=14):
     return round(atr, 2)
 
 def detect_fvg(highs, lows):
-    # تشخیص شکاف ارزش منصفانه (Fair Value Gap) در کندل‌های اخیر
     if len(highs) < 3:
         return "نامشخص"
-    # Bullish FVG: Low of candle 0 > High of candle 2
     if lows[-1] > highs[-3]:
         return f"شکاف صعودی (Bullish FVG) در محدوده ${highs[-3]} تا ${lows[-1]}"
-    # Bearish FVG: High of candle 0 < Low of candle 2
     if highs[-1] < lows[-3]:
         return f"شکاف نزولی (Bearish FVG) در محدوده ${highs[-1]} تا ${lows[-3]}"
     return "خنثی / پر شده"
 
-# ==================== 📊 جمع‌آوری دیتای مولتی‌تایم‌فریم و ماکرو ====================
+# ==================== 📊 جمع‌آوری دیتای چندبعدی ====================
 def fetch_klines(symbol, interval, limit):
     url = f"https://api.binance.us/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
     return requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10).json()
@@ -127,36 +124,29 @@ def get_monster_technical_data(symbol):
     try:
         clean_symbol = symbol.upper().replace("USDT", "").strip() + "USDT"
         
-        # 1. دیتای تایم‌فریم 1H
         res_1h = fetch_klines(clean_symbol, "1h", 200)
-        # 2. دیتای تایم‌فریم 4H
         res_4h = fetch_klines(clean_symbol, "4h", 100)
-        # 3. دیتای تایم‌فریم 1D
         res_1d = fetch_klines(clean_symbol, "1d", 40)
         
         if not isinstance(res_1h, list) or len(res_1h) < 50:
             return None
 
-        # استخراج 1H
         closes_1h = [float(k[4]) for k in res_1h]
         highs_1h = [float(k[2]) for k in res_1h]
         lows_1h = [float(k[3]) for k in res_1h]
         vols_1h = [float(k[5]) for k in res_1h]
 
-        # استخراج 4H و 1D
         closes_4h = [float(k[4]) for k in res_4h]
         closes_1d = [float(k[4]) for k in res_1d]
 
         price = closes_1h[-1]
         
-        # فیبوناچی از سقف و کف اخیر (۵۰ کندل اخیر)
         recent_high = max(highs_1h[-50:])
         recent_low = min(lows_1h[-50:])
         diff = recent_high - recent_low
         fib_618 = round(recent_high - (diff * 0.618), 2)
         fib_382 = round(recent_high - (diff * 0.382), 2)
 
-        # پیوت پوینت‌های کلاسیک
         h_prev = highs_1h[-2]
         l_prev = lows_1h[-2]
         c_prev = closes_1h[-2]
@@ -164,7 +154,6 @@ def get_monster_technical_data(symbol):
         r1 = round((2 * pivot) - l_prev, 2)
         s1 = round((2 * pivot) - h_prev, 2)
 
-        # آنالیز حجم: مقایسه کندل آخر با میانگین ۲۰ کندل
         avg_vol = sum(vols_1h[-20:]) / 20
         vol_spike = round(vols_1h[-1] / avg_vol, 2) if avg_vol > 0 else 1.0
 
@@ -176,13 +165,9 @@ def get_monster_technical_data(symbol):
             "price": price,
             "change_24h": round(((price - closes_1h[-24]) / closes_1h[-24]) * 100, 2) if len(closes_1h) >= 24 else 0,
             "fng": get_fear_and_greed(),
-            
-            # روند در ۳ تایم فریم
             "trend_1d": "صعودی 🟢" if closes_1d[-1] > calculate_ema(closes_1d, 20) else "نزولی 🔴",
             "trend_4h": "صعودی 🟢" if closes_4h[-1] > calculate_ema(closes_4h, 50) else "نزولی 🔴",
             "trend_1h": "صعودی 🟢" if price > calculate_ema(closes_1h, 20) else "نزولی 🔴",
-            
-            # اندیکاتورها 1H
             "rsi_1h": calculate_rsi(closes_1h),
             "rsi_4h": calculate_rsi(closes_4h),
             "ema20": calculate_ema(closes_1h, 20),
@@ -191,8 +176,6 @@ def get_monster_technical_data(symbol):
             "bb_up": bb_up, "bb_mid": bb_mid, "bb_low": bb_low,
             "macd_hist": macd_hist,
             "atr": calculate_atr(highs_1h, lows_1h, closes_1h),
-            
-            # داده‌های اسمارت‌مانی و پیوت
             "fvg": detect_fvg(highs_1h, lows_1h),
             "fib_618": fib_618,
             "fib_382": fib_382,
@@ -254,22 +237,15 @@ def query_institutional_ai(data):
     url = "https://text.pollinations.ai/"
     payload = {
         "messages": [{"role": "user", "content": prompt}],
-        "model": "mistral",
         "seed": 777
     }
     
     try:
-        res = requests.post(url, json=payload, timeout=40)
+        res = requests.post(url, json=payload, timeout=45)
         clean = res.text.replace("**", "").replace("###", "").replace("##", "")
         return clean
     except Exception:
-        # در صورت تایم‌اوت، با مدل پشتیبان فراخوانی می‌شود
-        try:
-            payload["model"] = "openai"
-            res = requests.post(url, json=payload, timeout=35)
-            return res.text.replace("**", "").replace("###", "").replace("##", "")
-        except Exception:
-            return "⚠️ ارتباط با موتور هوش مصنوعی برقرار نشد، چند لحظه بعد مجدداً دکمه را بزنید."
+        return "⚠️ در حال حاضر سرور هوش مصنوعی پاسخ نداد، لطفاً ۲۰ ثانیه بعد دکمه تحلیل مجدد را بزنید."
 
 # ==================== 🎛 کیبوردهای شیشه‌ای مدرن ====================
 def main_menu_keyboard():
@@ -298,7 +274,7 @@ def send_welcome(message):
     welcome_text = (
         "🦅 ابر دستیار کوانت و پرایس‌اکشن وال‌استریت فعال است!\n\n"
         "این سیستم مستقیماً به ۳ تایم‌فریم بایننس، شاخص ترس و طمع، داده‌های اسمارت‌مانی (SMC) و سطوح طلایی فیبوناچی متصل است.\n\n"
-        "یک ارز را انتخاب کنید یا نماد مورد نظرتان را بفرستید (مثلاً BTC یا SUI یا PEPE):"
+        "یک ارز را انتخاب کنید یا نماد مورد نظرتان را بفرستید (مثلاً BTC یا ETH یا SOL):"
     )
     bot.send_message(message.chat.id, welcome_text, reply_markup=main_menu_keyboard())
 
@@ -325,7 +301,7 @@ def handle_callbacks(call):
         
         data = get_monster_technical_data(symbol)
         if not data:
-            bot.edit_message_text(f"❌ نماد {symbol} در صرافی بایننس یافت نشد.", chat_id=call.message.chat.id, message_id=wait_msg.message_id)
+            bot.edit_message_text(f"❌ نماد {symbol} در بایننس یافت نشد.", chat_id=call.message.chat.id, message_id=wait_msg.message_id)
             return
             
         analysis = query_institutional_ai(data)
