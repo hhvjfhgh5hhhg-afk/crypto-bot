@@ -25,6 +25,9 @@ def keep_alive():
 # ========================================================
 
 bot = telebot.TeleBot(BOT_TOKEN)
+@bot.message_handler(func=lambda m: m.from_user.id != 7246722315)
+def block(m):
+    bot.reply_to(m, "⛔ این ربات شخصی است.")
 
 def calculate_rsi(closes, period=14):
     deltas = [closes[i+1] - closes[i] for i in range(len(closes)-1)]
