@@ -52,7 +52,7 @@ def calculate_ema(closes, period):
 def get_technical_data(symbol):
     try:
         symbol = symbol.upper() + "USDT"
-        url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1h&limit=100"
+        url = f"https://api.binance.us/api/v3/klines?symbol={symbol}&interval=1h&limit=100"
         headers = {"User-Agent": "Mozilla/5.0"}
         res = requests.get(url, headers=headers, timeout=15).json()
         closes = [float(k[4]) for k in res]
