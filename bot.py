@@ -1,350 +1,1045 @@
-import telebot
-from telebot import types
-import requests
-from flask import Flask
-from threading import Thread
 import os
-import math
-import re
+import time
+import logging
+import requests
+import telebot
 
-# ==================== 🔑 تنظیمات امنیتی ====================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_ID = 7246722315
+from datetime import datetime, timezone
+from telebot.types import ReplyKeyboardMarkup, KeyboardButton
 
-# ==================== 🌐 وب‌سرور ====================
-app = Flask('')
 
-@app.route('/')
-def home():
-    return "🦅 Beast Quantitative Institutional Crypto Engine is Live!"
+# ==================================================
+# CONFIG
+# ==================================================
 
-def run():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host='0.0.0.0', port=port)
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
-def keep_alive():
-    t = Thread(target=run)
-    t.start()
+ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
-keep_alive()
+BINANCE_URL = "https://api.binance.com"
 
-# ==================== 🤖 راه‌اندازی ربات ====================
-bot = telebot.TeleBot(BOT_TOKEN)
+REQUEST_TIMEOUT = 15
 
-@bot.message_handler(func=lambda m: m.from_user.id != ADMIN_ID)
-def block_message(m):
-    bot.reply_to(m, "⛔ این ربات شخصی و اختصاصی است.")
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
 
-@bot.callback_query_handler(func=lambda call: call.from_user.id != ADMIN_ID)
-def block_callback(call):
-    bot.answer_callback_query(call.id, "⛔ دسترسی غیرمجاز.", show_alert=True)
+AI_BASE_URL = os.getenv(
+    "AI_BASE_URL",
+    "https://api.openai.com/v1"
+).rstrip("/")
 
-# ==================== 📐 جعبه‌ابزار محاسبات کوانت ====================
-def calculate_rsi(closes, period=14):
-    if len(closes) < period + 1:
-        return 50.0
-    deltas = [closes[i+1] - closes[i] for i in range(len(closes)-1)]
-    gains = [d if d > 0 else 0 for d in deltas]
-    losses = [-d if d < 0 else 0 for d in deltas]
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    for i in range(period, len(deltas)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return round(100 - (100 / (1 + rs)), 2)
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
 
-def calculate_ema_series(closes, period):
-    if len(closes) < period:
-        return [closes[-1]] * len(closes)
-    multiplier = 2 / (period + 1)
-    ema = [sum(closes[:period]) / period]
-    for price in closes[period:]:
-        ema.append((price - ema[-1]) * multiplier + ema[-1])
-    return ema
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
 
-def calculate_ema(closes, period):
-    return round(calculate_ema_series(closes, period)[-1], 2)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
 
-def calculate_bollinger(closes, period=20, std_dev=2):
-    if len(closes) < period:
-        p = closes[-1]
-        return p, p, p
-    slice_data = closes[-period:]
-    sma = sum(slice_data) / period
-    variance = sum((x - sma) ** 2 for x in slice_data) / period
-    std = math.sqrt(variance)
-    return round(sma + (std * std_dev), 2), round(sma, 2), round(sma - (std * std_dev), 2)
+log = logging.getLogger(__name__)
 
-def calculate_macd(closes):
-    if len(closes) < 35:
-        return 0, 0, 0
-    e12 = calculate_ema_series(closes, 12)
-    e26 = calculate_ema_series(closes, 26)
-    m_len = min(len(e12), len(e26))
-    macd_line = [e12[-m_len + i] - e26[-m_len + i] for i in range(m_len)]
-    sig = calculate_ema_series(macd_line, 9)
-    return round(macd_line[-1], 2), round(sig[-1], 2), round(macd_line[-1] - sig[-1], 2)
+session = requests.Session()
 
-def calculate_atr(highs, lows, closes, period=14):
-    if len(closes) < period + 1:
-        return round(highs[-1] - lows[-1], 2)
-    tr_list = [max(highs[i] - lows[i], abs(highs[i] - closes[i-1]), abs(lows[i] - closes[i-1])) for i in range(1, len(closes))]
-    atr = sum(tr_list[:period]) / period
-    for i in range(period, len(tr_list)):
-        atr = (atr * (period - 1) + tr_list[i]) / period
-    return round(atr, 2)
+bot = telebot.TeleBot(
+    BOT_TOKEN,
+    parse_mode="HTML"
+)
 
-def detect_fvg(highs, lows):
-    if len(highs) < 3:
-        return "نامشخص"
-    if lows[-1] > highs[-3]:
-        return f"شکاف صعودی (Bullish FVG) در محدوده ${highs[-3]} تا ${lows[-1]}"
-    if highs[-1] < lows[-3]:
-        return f"شکاف نزولی (Bearish FVG) در محدوده ${highs[-1]} تا ${lows[-3]}"
-    return "خنثی / پر شده"
 
-# ==================== 📊 جمع‌آوری دیتای چندبعدی ====================
+# ==================================================
+# SYMBOLS
+# ==================================================
+
+SYMBOLS = [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "DOGEUSDT"
+]
+
+
+TIMEFRAMES = {
+    "1h": 240,
+    "4h": 240,
+    "1d": 240
+}
+
+
+# ==================================================
+# HTTP REQUEST
+# ==================================================
+
+def get_json(url, params=None):
+
+    response = session.get(
+        url,
+        params=params,
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
+
+# ==================================================
+# BINANCE DATA
+# ==================================================
+
 def fetch_klines(symbol, interval, limit):
-    url = f"https://api.binance.us/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
-    return requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10).json()
 
-def get_fear_and_greed():
+    data = get_json(
+        BINANCE_URL + "/api/v3/klines",
+        {
+            "symbol": symbol,
+            "interval": interval,
+            "limit": limit
+        }
+    )
+
+    now = int(time.time() * 1000)
+
+    # فقط کندل‌های بسته‌شده
+    data = [
+        candle for candle in data
+        if int(candle[6]) < now
+    ]
+
+    if len(data) < 200:
+        raise ValueError(
+            f"داده کافی برای {symbol} {interval} وجود ندارد."
+        )
+
+    candles = []
+
+    for c in data:
+
+        candles.append({
+
+            "time": int(c[0]),
+
+            "open": float(c[1]),
+
+            "high": float(c[2]),
+
+            "low": float(c[3]),
+
+            "close": float(c[4]),
+
+            "volume": float(c[5]),
+
+            "close_time": int(c[6])
+
+        })
+
+    return candles
+
+
+# ==================================================
+# FEAR AND GREED
+# ==================================================
+
+def get_fear_greed():
+
     try:
-        res = requests.get("https://api.alternative.me/fng/?limit=1", timeout=5).json()
-        val = res['data'][0]['value']
-        status = res['data'][0]['value_classification']
-        return f"{val}/100 ({status})"
-    except Exception:
-        return "نامشخص"
 
-def get_monster_technical_data(symbol):
-    try:
-        clean_symbol = symbol.upper().replace("USDT", "").strip() + "USDT"
-        
-        res_1h = fetch_klines(clean_symbol, "1h", 200)
-        res_4h = fetch_klines(clean_symbol, "4h", 100)
-        res_1d = fetch_klines(clean_symbol, "1d", 40)
-        
-        if not isinstance(res_1h, list) or len(res_1h) < 50:
-            return None
+        data = get_json(
+            "https://api.alternative.me/fng/",
+            {"limit": 1}
+        )
 
-        closes_1h = [float(k[4]) for k in res_1h]
-        highs_1h = [float(k[2]) for k in res_1h]
-        lows_1h = [float(k[3]) for k in res_1h]
-        vols_1h = [float(k[5]) for k in res_1h]
-
-        closes_4h = [float(k[4]) for k in res_4h]
-        closes_1d = [float(k[4]) for k in res_1d]
-
-        price = closes_1h[-1]
-        
-        recent_high = max(highs_1h[-50:])
-        recent_low = min(lows_1h[-50:])
-        diff = recent_high - recent_low
-        fib_618 = round(recent_high - (diff * 0.618), 2)
-        fib_382 = round(recent_high - (diff * 0.382), 2)
-
-        h_prev = highs_1h[-2]
-        l_prev = lows_1h[-2]
-        c_prev = closes_1h[-2]
-        pivot = (h_prev + l_prev + c_prev) / 3
-        r1 = round((2 * pivot) - l_prev, 2)
-        s1 = round((2 * pivot) - h_prev, 2)
-
-        avg_vol = sum(vols_1h[-20:]) / 20
-        vol_spike = round(vols_1h[-1] / avg_vol, 2) if avg_vol > 0 else 1.0
-
-        bb_up, bb_mid, bb_low = calculate_bollinger(closes_1h)
-        macd, macd_sig, macd_hist = calculate_macd(closes_1h)
+        item = data["data"][0]
 
         return {
-            "symbol": clean_symbol,
-            "price": price,
-            "change_24h": round(((price - closes_1h[-24]) / closes_1h[-24]) * 100, 2) if len(closes_1h) >= 24 else 0,
-            "fng": get_fear_and_greed(),
-            "trend_1d": "صعودی 🟢" if closes_1d[-1] > calculate_ema(closes_1d, 20) else "نزولی 🔴",
-            "trend_4h": "صعودی 🟢" if closes_4h[-1] > calculate_ema(closes_4h, 50) else "نزولی 🔴",
-            "trend_1h": "صعودی 🟢" if price > calculate_ema(closes_1h, 20) else "نزولی 🔴",
-            "rsi_1h": calculate_rsi(closes_1h),
-            "rsi_4h": calculate_rsi(closes_4h),
-            "ema20": calculate_ema(closes_1h, 20),
-            "ema50": calculate_ema(closes_1h, 50),
-            "ema200": calculate_ema(closes_1h, 200),
-            "bb_up": bb_up, "bb_mid": bb_mid, "bb_low": bb_low,
-            "macd_hist": macd_hist,
-            "atr": calculate_atr(highs_1h, lows_1h, closes_1h),
-            "fvg": detect_fvg(highs_1h, lows_1h),
-            "fib_618": fib_618,
-            "fib_382": fib_382,
-            "pivot": round(pivot, 2),
-            "r1": r1, "s1": s1,
-            "sup_24h": min(lows_1h[-24:]),
-            "res_24h": max(highs_1h[-24:]),
-            "vol_spike": vol_spike
+            "value": int(item["value"]),
+            "classification": item["value_classification"]
         }
+
     except Exception as e:
-        print(f"Data Pipeline Error: {e}")
+
+        log.warning("Fear and Greed error: %s", e)
+
         return None
 
-# ==================== 🧠 موتور هوش مصنوعی ارشد هج‌فاند ====================
-def query_institutional_ai(data):
-    prompt = f"""
-تو مدیر ارشد تحلیل و معاملات کمیتی (Head of Quantitative Trading & SMC Analyst) در یک صندوق سرمایه‌گذاری تهاجمی وال‌استریت هستی.
-وظیفه داری یک گزارش کالبدشکافی فوق‌العاده عمیق، قاطع، برنده و سنگین به زبان فارسی برای {data['symbol']} صادر کنی.
 
-📊 ماتریس داده‌های زنده و چندبعدی:
-- قیمت لحظه‌ای: ${data['price']} (تغییر ۲۴ ساعته: {data['change_24h']}%)
-- سنتیمنت کلان کریپتو (Fear & Greed): {data['fng']}
-- ساختار روند مولتی‌تایم‌فریم (MTF): روزانه={data['trend_1d']} | ۴ ساعته={data['trend_4h']} | ۱ ساعته={data['trend_1h']}
-- مومنتوم RSI: تایم ۱ ساعته={data['rsi_1h']} | تایم ۴ ساعته={data['rsi_4h']}
-- میانگین‌ها: EMA20={data['ema20']} | EMA50={data['ema50']} | EMA200={data['ema200']}
-- نوسان و هیستوگرام: ATR=${data['atr']} | MACD Hist={data['macd_hist']} | باندهای بولینگر=[کف:{data['bb_low']} | سقف:{data['bb_up']}]
-- حجم مارکت: ضریب جهش حجم کندل اخیر={data['vol_spike']}x برابر میانگین
-- پول هوشمند (SMC): {data['fvg']}
-- سطوح طلایی فیبوناچی: فیبو 0.618=${data['fib_618']} | فیبو 0.382=${data['fib_382']}
-- سطوح کلیدی: پیوت={data['pivot']} | حمایت S1=${data['s1']} | مقاومت R1=${data['r1']} | کف ۲۴ساعته=${data['sup_24h']} | سقف ۲۴ساعته=${data['res_24h']}
+# ==================================================
+# EMA
+# ==================================================
 
-📌 ساختار گزارش باید دقیقاً شامل این ۵ بخش به شدت حرفه‌ای باشد (بدون هرگونه کاراکتر ** یا ###):
+def calculate_ema(values, period):
 
-🧭 ۱. تحلیل مولتی‌تایم‌فریم و سنتیمنت کلان:
-(بررسی هم‌راستایی تایم‌فریم‌های 1D/4H/1H و وضعیت شاخص ترس و طمع)
+    if len(values) < period:
+        raise ValueError("داده کافی برای EMA وجود ندارد.")
 
-⚡ ۲. کالبدشکافی اسمارت‌مانی (SMC) و جریان سفارشات:
-(تحلیل نقدینگی، FVG، رفتار حجم و واکنش به سطوح طلایی فیبوناچی)
+    multiplier = 2 / (period + 1)
 
-🔬 ۳. هم‌پوشانی فنی اندیکاتورها (Confluence Matrix):
-(بررسی دقیق قدرت خریدار/فروشنده با ترکیب RSI مولتی، مکدی و باندهای بولینگر)
+    initial = sum(values[:period]) / period
 
-🎯 ۴. ستاپ معاملاتی فوق‌دقیق و با بالاترین احتمال برد (High-Probability Setup):
-• نوع معامله: [Long 🟢 / Short 🔴 / بدون پوزیشن و نظاره ⚪]
-• پله‌های ورود دقیق (Entry Triggers):
-• حد ضرر قطعی و استراتژیک (Hard Stop Loss):
-• تارگت اول (سیو سود ۵۰٪ + ریسک‌فری):
-• تارگت دوم (هدف منطقی ساختار):
-• تارگت سوم (تارگت جهش نهایی):
-• نسبت سود به زیان (Risk to Reward):
-• اهرم (Leverage) مجاز بر اساس ATR:
+    result = [initial] * (period - 1)
 
-🛡 ۵. شروط بی‌اعتباری ستاپ (Invalidation Level):
-(شکست دقیق کدام سطح باعث باطل شدن کامل این تحلیل می‌شود)
+    current = initial
 
-لحن تحلیل باید بی‌رحمانه دقیق، علمی، دارای اعداد شفاف و کاملاً آماده برای ورود به معامله باشد.
+    result.append(current)
+
+    for price in values[period:]:
+
+        current = (
+            price * multiplier
+            + current * (1 - multiplier)
+        )
+
+        result.append(current)
+
+    return result
+
+
+# ==================================================
+# RSI
+# ==================================================
+
+def calculate_rsi(values, period=14):
+
+    if len(values) <= period:
+        raise ValueError("داده کافی برای RSI وجود ندارد.")
+
+    gains = []
+    losses = []
+
+    for i in range(1, len(values)):
+
+        change = values[i] - values[i - 1]
+
+        gains.append(max(change, 0))
+
+        losses.append(max(-change, 0))
+
+    avg_gain = sum(gains[:period]) / period
+
+    avg_loss = sum(losses[:period]) / period
+
+    for i in range(period, len(gains)):
+
+        avg_gain = (
+            avg_gain * (period - 1) + gains[i]
+        ) / period
+
+        avg_loss = (
+            avg_loss * (period - 1) + losses[i]
+        ) / period
+
+    if avg_loss == 0:
+        return 100
+
+    rs = avg_gain / avg_loss
+
+    return 100 - (100 / (1 + rs))
+
+
+# ==================================================
+# MACD
+# ==================================================
+
+def calculate_macd(values):
+
+    fast = calculate_ema(values, 12)
+
+    slow = calculate_ema(values, 26)
+
+    macd_line = [
+        a - b for a, b in zip(fast, slow)
+    ]
+
+    signal = calculate_ema(macd_line, 9)
+
+    histogram = macd_line[-1] - signal[-1]
+
+    return histogram
+
+
+# ==================================================
+# ATR
+# ==================================================
+
+def calculate_atr(candles, period=14):
+
+    true_ranges = []
+
+    for i in range(1, len(candles)):
+
+        high = candles[i]["high"]
+
+        low = candles[i]["low"]
+
+        previous_close = candles[i - 1]["close"]
+
+        tr = max(
+
+            high - low,
+
+            abs(high - previous_close),
+
+            abs(low - previous_close)
+
+        )
+
+        true_ranges.append(tr)
+
+    value = sum(true_ranges[:period]) / period
+
+    for tr in true_ranges[period:]:
+
+        value = (
+            value * (period - 1) + tr
+        ) / period
+
+    return value
+
+
+# ==================================================
+# BOLLINGER BANDS
+# ==================================================
+
+def calculate_bollinger(values, period=20):
+
+    sample = values[-period:]
+
+    middle = sum(sample) / period
+
+    variance = sum(
+        (x - middle) ** 2 for x in sample
+    ) / period
+
+    deviation = variance ** 0.5
+
+    upper = middle + 2 * deviation
+
+    lower = middle - 2 * deviation
+
+    return lower, middle, upper
+
+
+# ==================================================
+# VOLUME ANALYSIS
+# ==================================================
+
+def calculate_volume_ratio(candles):
+
+    recent_volume = candles[-1]["volume"]
+
+    previous = candles[-21:-1]
+
+    average = sum(
+        c["volume"] for c in previous
+    ) / len(previous)
+
+    if average == 0:
+        return 0
+
+    return recent_volume / average
+
+
+# ==================================================
+# TIMEFRAME ANALYSIS
+# ==================================================
+
+def analyze_timeframe(candles):
+
+    closes = [
+        c["close"] for c in candles
+    ]
+
+    current = closes[-1]
+
+    ema20 = calculate_ema(closes, 20)[-1]
+
+    ema50 = calculate_ema(closes, 50)[-1]
+
+    ema200 = calculate_ema(closes, 200)[-1]
+
+    rsi = calculate_rsi(closes)
+
+    macd = calculate_macd(closes)
+
+    atr = calculate_atr(candles)
+
+    bb_lower, bb_middle, bb_upper = (
+        calculate_bollinger(closes)
+    )
+
+    volume_ratio = calculate_volume_ratio(candles)
+
+    if current > ema20 > ema50:
+
+        trend = "صعودی"
+
+    elif current < ema20 < ema50:
+
+        trend = "نزولی"
+
+    else:
+
+        trend = "خنثی"
+
+    return {
+
+        "price": current,
+
+        "ema20": ema20,
+
+        "ema50": ema50,
+
+        "ema200": ema200,
+
+        "rsi": rsi,
+
+        "macd": macd,
+
+        "atr": atr,
+
+        "bb_lower": bb_lower,
+
+        "bb_middle": bb_middle,
+
+        "bb_upper": bb_upper,
+
+        "volume_ratio": volume_ratio,
+
+        "trend": trend,
+
+        "high": max(
+            c["high"] for c in candles[-50:]
+        ),
+
+        "low": min(
+            c["low"] for c in candles[-50:]
+        )
+
+    }
+
+
+# ==================================================
+# FEAR AND GREED TEXT
+# ==================================================
+
+def sentiment_text(data):
+
+    if not data:
+        return "داده در دسترس نیست"
+
+    return (
+        f'{data["value"]}/100'
+        f' | {data["classification"]}'
+    )
+
+
+# ==================================================
+# PRICE FORMAT
+# ==================================================
+
+def format_price(price):
+
+    if price >= 1000:
+        return f"{price:,.2f}"
+
+    elif price >= 1:
+        return f"{price:.4f}"
+
+    return f"{price:.7f}"
+
+
+# ==================================================
+# MAIN REPORT
+# ==================================================
+
+def create_report(symbol, analysis, sentiment):
+
+    h1 = analysis["1h"]
+
+    h4 = analysis["4h"]
+
+    d1 = analysis["1d"]
+
+    price = h1["price"]
+
+    trends = [
+        h1["trend"],
+        h4["trend"],
+        d1["trend"]
+    ]
+
+    bullish = trends.count("صعودی")
+
+    bearish = trends.count("نزولی")
+
+    if bullish >= 2:
+
+        market_direction = "تمایل صعودی"
+
+    elif bearish >= 2:
+
+        market_direction = "تمایل نزولی"
+
+    else:
+
+        market_direction = "ساختار ترکیبی"
+
+    if h1["rsi"] >= 70:
+
+        rsi_status = "اشباع خرید"
+
+    elif h1["rsi"] <= 30:
+
+        rsi_status = "اشباع فروش"
+
+    else:
+
+        rsi_status = "محدوده میانی"
+
+    if h1["macd"] > 0:
+
+        macd_status = "مثبت"
+
+    elif h1["macd"] < 0:
+
+        macd_status = "منفی"
+
+    else:
+
+        macd_status = "نزدیک صفر"
+
+    support = min(
+        h1["low"],
+        h4["low"]
+    )
+
+    resistance = max(
+        h1["high"],
+        h4["high"]
+    )
+
+    atr_percent = (
+        h1["atr"] / price
+    ) * 100
+
+    report = f"""
+
+<b>📊 تحلیل حرفه‌ای {symbol}</b>
+
+زمان UTC:
+{datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")}
+
+
+━━━━━━━━━━━━━━━━━━
+
+<b>۱. ساختار چندتایم‌فریمی</b>
+
+قیمت: <code>{format_price(price)}</code>
+
+۱ ساعته: {h1["trend"]}
+
+۴ ساعته: {h4["trend"]}
+
+روزانه: {d1["trend"]}
+
+نتیجه کلی: <b>{market_direction}</b>
+
+
+━━━━━━━━━━━━━━━━━━
+
+<b>۲. اندیکاتورها</b>
+
+RSI یک‌ساعته:
+{h1["rsi"]:.2f}
+
+وضعیت RSI:
+{rsi_status}
+
+MACD:
+{macd_status}
+
+EMA20:
+{format_price(h1["ema20"])}
+
+EMA50:
+{format_price(h1["ema50"])}
+
+EMA200:
+{format_price(h1["ema200"])}
+
+ATR:
+{format_price(h1["atr"])}
+
+ATR درصدی:
+{atr_percent:.2f}%
+
+
+━━━━━━━━━━━━━━━━━━
+
+<b>۳. حجم معاملات</b>
+
+نسبت حجم به میانگین ۲۰ کندل:
+
+{h1["volume_ratio"]:.2f}x
+
+
+━━━━━━━━━━━━━━━━━━
+
+<b>۴. Bollinger Bands</b>
+
+باند بالا:
+
+{format_price(h1["bb_upper"])}
+
+باند میانی:
+
+{format_price(h1["bb_middle"])}
+
+باند پایین:
+
+{format_price(h1["bb_lower"])}
+
+
+━━━━━━━━━━━━━━━━━━
+
+<b>۵. محدوده‌های مهم</b>
+
+حمایت محدوده اخیر:
+
+<code>{format_price(support)}</code>
+
+مقاومت محدوده اخیر:
+
+<code>{format_price(resistance)}</code>
+
+
+━━━━━━━━━━━━━━━━━━
+
+<b>۶. احساسات بازار</b>
+
+Fear & Greed:
+
+{sentiment_text(sentiment)}
+
+
+━━━━━━━━━━━━━━━━━━
+
+<b>۷. سناریوهای احتمالی</b>
+
+🟢 سناریوی صعودی:
+
+تثبیت قیمت بالای EMA20 و EMA50 در تایم‌فریم یک‌ساعته، همراه با بهبود مومنتوم و حجم، می‌تواند نشانه تقویت خریداران باشد.
+
+🔴 سناریوی نزولی:
+
+از دست رفتن EMA20 و EMA50 و شکست کف‌های اخیر با افزایش حجم می‌تواند فشار فروش را تقویت کند.
+
+🟡 سناریوی خنثی:
+
+نوسان بین حمایت و مقاومت اخیر بدون افزایش حجم، نشانه نبود برتری واضح خریداران یا فروشندگان است.
+
+
+━━━━━━━━━━━━━━━━━━
+
+<b>۸. محدودیت‌های تحلیل</b>
+
+در این نسخه اطلاعات زیر دریافت نمی‌شوند:
+
+• Open Interest
+• Funding Rate
+• Liquidation Data
+• CVD
+• Order Book
+• On-chain Flows
+
+بنابراین درباره آن‌ها ادعایی نمی‌شود.
+
+این گزارش سیگنال قطعی خرید یا فروش نیست.
+
+برای ورود به معامله باید حد ضرر، نسبت ریسک به بازده، کارمزد و اندازه پوزیشن جداگانه محاسبه شوند.
+
 """
 
-    url = "https://text.pollinations.ai/"
-    payload = {
-        "messages": [{"role": "user", "content": prompt}],
-        "seed": 777
-    }
-    
+    return report
+
+
+# ==================================================
+# OPTIONAL AI ANALYSIS
+# ==================================================
+
+def ai_analysis(report):
+
+    if not AI_API_KEY:
+        return None
+
     try:
-        res = requests.post(url, json=payload, timeout=45)
-        clean = res.text.replace("**", "").replace("###", "").replace("##", "")
-        return clean
-    except Exception:
-        return "⚠️ در حال حاضر سرور هوش مصنوعی پاسخ نداد، لطفاً ۲۰ ثانیه بعد دکمه تحلیل مجدد را بزنید."
 
-# ==================== 🎛 کیبوردهای شیشه‌ای مدرن ====================
-def main_menu_keyboard():
-    markup = types.InlineKeyboardMarkup(row_width=3)
-    markup.add(
-        types.InlineKeyboardButton("🪙 بیت‌کوین (BTC)", callback_data="analyze_BTC"),
-        types.InlineKeyboardButton("🔷 اتریوم (ETH)", callback_data="analyze_ETH"),
-        types.InlineKeyboardButton("🟣 سولانا (SOL)", callback_data="analyze_SOL"),
-        types.InlineKeyboardButton("🟡 بایننس (BNB)", callback_data="analyze_BNB"),
-        types.InlineKeyboardButton("🌐 ریپل (XRP)", callback_data="analyze_XRP"),
-        types.InlineKeyboardButton("🐶 دوج‌کوین (DOGE)", callback_data="analyze_DOGE")
-    )
-    return markup
+        response = session.post(
 
-def action_keyboard(symbol):
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        types.InlineKeyboardButton("🔄 تحلیل مجدد با دیتای زنده", callback_data=f"analyze_{symbol}"),
-        types.InlineKeyboardButton("🏠 منوی اصلی ارزها", callback_data="menu_home")
-    )
-    return markup
+            AI_BASE_URL + "/chat/completions",
 
-# ==================== 📩 هندلرهای تلگرام ====================
-@bot.message_handler(commands=['start', 'menu'])
-def send_welcome(message):
-    welcome_text = (
-        "🦅 ابر دستیار کوانت و پرایس‌اکشن وال‌استریت فعال است!\n\n"
-        "این سیستم مستقیماً به ۳ تایم‌فریم بایننس، شاخص ترس و طمع، داده‌های اسمارت‌مانی (SMC) و سطوح طلایی فیبوناچی متصل است.\n\n"
-        "یک ارز را انتخاب کنید یا نماد مورد نظرتان را بفرستید (مثلاً BTC یا ETH یا SOL):"
-    )
-    bot.send_message(message.chat.id, welcome_text, reply_markup=main_menu_keyboard())
+            headers={
 
-@bot.callback_query_handler(func=lambda call: True)
-def handle_callbacks(call):
-    if call.data == "menu_home":
-        bot.edit_message_text(
-            "🦅 منوی اصلی تحلیل سنگین کریپتو:\nارز مورد نظر را انتخاب کنید:",
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-            reply_markup=main_menu_keyboard()
+                "Authorization": f"Bearer {AI_API_KEY}",
+
+                "Content-Type": "application/json"
+
+            },
+
+            json={
+
+                "model": AI_MODEL,
+
+                "temperature": 0.2,
+
+                "messages": [
+
+                    {
+
+                        "role": "system",
+
+                        "content": """
+تو یک تحلیل‌گر حرفه‌ای بازار رمزارز هستی.
+
+وظیفه تو تحلیل دقیق داده‌های ارائه‌شده است.
+
+قوانین:
+
+۱. هیچ داده‌ای را اختراع نکن.
+
+۲. از اطلاعات موجود فراتر نرو.
+
+۳. اگر داده‌ای موجود نیست، صریحاً بگو.
+
+۴. تحلیل چندتایم‌فریمی انجام بده.
+
+۵. تناقض بین اندیکاتورها را بررسی کن.
+
+۶. سناریوهای احتمالی را توضیح بده.
+
+۷. سیگنال قطعی خرید یا فروش صادر نکن.
+
+۸. هیچ قیمت ورود، حد ضرر یا تارگت ساختگی نساز.
+
+پاسخ را فارسی و حرفه‌ای بنویس.
+حداکثر پنج نکته مهم ارائه بده.
+"""
+
+                    },
+
+                    {
+
+                        "role": "user",
+
+                        "content": report
+
+                    }
+
+                ]
+
+            },
+
+            timeout=45
+
         )
-        bot.answer_callback_query(call.id)
+
+        response.raise_for_status()
+
+        return response.json()["choices"][0]["message"]["content"]
+
+    except Exception as e:
+
+        log.warning("AI error: %s", e)
+
+        return None
+
+
+# ==================================================
+# MAIN ANALYSIS ENGINE
+# ==================================================
+
+def run_analysis(symbol):
+
+    analysis = {}
+
+    for timeframe, limit in TIMEFRAMES.items():
+
+        candles = fetch_klines(
+            symbol,
+            timeframe,
+            limit
+        )
+
+        analysis[timeframe] = analyze_timeframe(
+            candles
+        )
+
+    sentiment = get_fear_greed()
+
+    report = create_report(
+        symbol,
+        analysis,
+        sentiment
+    )
+
+    ai_result = ai_analysis(report)
+
+    if ai_result:
+
+        report += """
+
+━━━━━━━━━━━━━━━━━━
+
+<b>🤖 تحلیل تکمیلی هوش مصنوعی</b>
+
+""" + ai_result
+
+    elif AI_API_KEY:
+
+        report += """
+
+<i>سرویس هوش مصنوعی موقتاً پاسخ نداد.</i>
+
+"""
+
+    else:
+
+        report += """
+
+<i>تحلیل توسط موتور محاسباتی داخلی انجام شده است.
+برای فعال‌کردن تحلیل AI باید API Key تنظیم شود.</i>
+
+"""
+
+    return report
+
+
+# ==================================================
+# TELEGRAM KEYBOARD
+# ==================================================
+
+def create_keyboard():
+
+    keyboard = ReplyKeyboardMarkup(
+        resize_keyboard=True
+    )
+
+    keyboard.row(
+        KeyboardButton("BTCUSDT"),
+        KeyboardButton("ETHUSDT")
+    )
+
+    keyboard.row(
+        KeyboardButton("SOLUSDT"),
+        KeyboardButton("BNBUSDT")
+    )
+
+    keyboard.row(
+        KeyboardButton("XRPUSDT"),
+        KeyboardButton("DOGEUSDT")
+    )
+
+    keyboard.row(
+        KeyboardButton("راهنما")
+    )
+
+    return keyboard
+
+
+# ==================================================
+# ACCESS CONTROL
+# ==================================================
+
+def is_allowed(message):
+
+    if not ADMIN_ID:
+        return True
+
+    return str(message.from_user.id) == ADMIN_ID
+
+
+# ==================================================
+# SYMBOL VALIDATION
+# ==================================================
+
+def normalize_symbol(text):
+
+    symbol = (
+        text.upper()
+        .replace("/", "")
+        .replace("-", "")
+        .replace(" ", "")
+    )
+
+    if not symbol.endswith("USDT"):
+
+        symbol += "USDT"
+
+    if not symbol[:-4].isalnum() or len(symbol) > 20:
+
+        raise ValueError("نماد نامعتبر است.")
+
+    return symbol
+
+
+# ==================================================
+# START COMMAND
+# ==================================================
+
+@bot.message_handler(commands=["start", "help"])
+def start(message):
+
+    if not is_allowed(message):
+
+        bot.reply_to(
+            message,
+            "دسترسی مجاز نیست."
+        )
+
         return
 
-    if call.data.startswith("analyze_"):
-        symbol = call.data.split("_")[1]
-        bot.answer_callback_query(call.id, f"در حال اجرای اسکن کامل {symbol}...")
-        
-        wait_msg = bot.send_message(
-            call.message.chat.id,
-            f"⏳ در حال اسکن هم‌زمان ۳ تایم‌فریم (1D, 4H, 1H)، شاخص ترس و طمع، سطوح فیبوناچی و جریان سفارشات برای {symbol}..."
-        )
-        
-        data = get_monster_technical_data(symbol)
-        if not data:
-            bot.edit_message_text(f"❌ نماد {symbol} در بایننس یافت نشد.", chat_id=call.message.chat.id, message_id=wait_msg.message_id)
-            return
-            
-        analysis = query_institutional_ai(data)
-        final_reply = f"🦅 گزارش کالبدشکافی نهادی {data['symbol']}\n\n{analysis}"
-        
-        bot.edit_message_text(
-            final_reply,
-            chat_id=call.message.chat.id,
-            message_id=wait_msg.message_id,
-            reply_markup=action_keyboard(symbol)
-        )
+    bot.send_message(
 
-@bot.message_handler(func=lambda msg: True)
-def handle_all_messages(message):
-    text = message.text.strip().upper().replace("USDT", "")
-    possible_symbol = re.sub(r'[^A-Z0-9]', '', text)
-    
-    if 2 <= len(possible_symbol) <= 10:
-        wait_msg = bot.reply_to(
+        message.chat.id,
+
+        """
+سلام رفیق! 👋
+
+به ربات تحلیل بازار ارز دیجیتال خوش آمدی.
+
+یک ارز انتخاب کن یا نماد آن را ارسال کن.
+
+مثال:
+
+BTCUSDT
+
+ETHUSDT
+
+SOLUSDT
+
+تحلیل در سه تایم‌فریم انجام می‌شود.
+""",
+
+        reply_markup=create_keyboard()
+
+    )
+
+
+# ==================================================
+# MESSAGE HANDLER
+# ==================================================
+
+@bot.message_handler(
+    func=lambda message: True,
+    content_types=["text"]
+)
+
+def handle_message(message):
+
+    if not is_allowed(message):
+
+        bot.reply_to(
             message,
-            f"⏳ در حال اجرای آنالیز چندبعدی، اسمارت‌مانی و سنتیمنت برای {possible_symbol}..."
+            "دسترسی مجاز نیست."
         )
-        data = get_monster_technical_data(possible_symbol)
-        if not data:
-            bot.edit_message_text(
-                f"❌ نماد '{possible_symbol}' پیدا نشد. لطفاً نماد انگلیسی صحیح را ارسال کنید (مثلاً SOL یا BTC).",
-                chat_id=message.chat.id,
-                message_id=wait_msg.message_id
-            )
-            return
 
-        analysis = query_institutional_ai(data)
-        final_reply = f"🦅 گزارش کالبدشکافی نهادی {data['symbol']}\n\n{analysis}"
-        
+        return
+
+    raw = message.text.strip()
+
+    if raw == "راهنما":
+
+        bot.reply_to(
+            message,
+            "نماد ارز را ارسال کن؛ مثلاً BTCUSDT"
+        )
+
+        return
+
+    try:
+
+        symbol = normalize_symbol(raw)
+
+    except ValueError as e:
+
+        bot.reply_to(message, str(e))
+
+        return
+
+    status = bot.reply_to(
+
+        message,
+
+        f"⏳ در حال تحلیل {symbol} ..."
+
+    )
+
+    try:
+
+        report = run_analysis(symbol)
+
+        if len(report) > 3900:
+
+            report = report[:3850]
+
         bot.edit_message_text(
-            final_reply,
-            chat_id=message.chat.id,
-            message_id=wait_msg.message_id,
-            reply_markup=action_keyboard(possible_symbol)
-        )
-    else:
-        bot.reply_to(message, "لطفاً نماد ارز مورد نظرتان را به انگلیسی ارسال کنید (مثلاً BTC یا ETH).")
 
-# ==================== 🚀 استارت ====================
-print("Institutional Monster Engine Started...")
-bot.infinity_polling(timeout=25, long_polling_timeout=10)
+            report,
+
+            message.chat.id,
+
+            status.message_id,
+
+            parse_mode="HTML",
+
+            disable_web_page_preview=True
+
+        )
+
+    except requests.HTTPError as e:
+
+        log.exception("API HTTP error")
+
+        bot.edit_message_text(
+
+            "خطا در دریافت اطلاعات بازار از Binance.\n"
+            "ممکن است نماد پشتیبانی نشود یا API در دسترس نباشد.",
+
+            message.chat.id,
+
+            status.message_id
+
+        )
+
+    except Exception as e:
+
+        log.exception("Analysis error")
+
+        bot.edit_message_text(
+
+            f"خطا در تحلیل:\n<code>{str(e)[:500]}</code>",
+
+            message.chat.id,
+
+            status.message_id,
+
+            parse_mode="HTML"
+
+        )
+
+
+# ==================================================
+# RUN BOT
+# ==================================================
+
+if __name__ == "__main__":
+
+    log.info("Crypto Analyst Bot Started")
+
+    bot.infinity_polling(
+        skip_pending=True,
+        timeout=30,
+        long_polling_timeout=30
+)
