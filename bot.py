@@ -74,7 +74,7 @@ def ask_ai(prompt):
         url = "https://text.pollinations.ai/"
         payload = {"messages": [{"role": "user", "content": prompt}]}
         res = requests.post(url, json=payload, timeout=35)
-        return res.text
+        return res.text.replace("**", "").replace("###", "")
     except Exception:
         return "⚠️ در حال حاضر ارتباط با هوش مصنوعی برقرار نشد، مجدداً تلاش کنید."
 
