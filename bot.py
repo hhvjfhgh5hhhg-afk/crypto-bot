@@ -6,7 +6,7 @@ from threading import Thread
 import os
 
 # ================= 🔑 تنظیمات توکن شما =================
-BOT_TOKEN = "8944986368:AAGHqzBJMnylO3qIfTEGeC1V_h281dd9Jgs"
+BOT_TOKEN =os.environ["BOT_TOKEN"]
 
 # وب‌سرور داخلی برای زنده نگه داشتن ربات در سرور ابری
 app = Flask('')
