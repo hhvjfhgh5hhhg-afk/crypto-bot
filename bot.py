@@ -1,420 +1,677 @@
 import os
 import time
+import math
+import sqlite3
 import logging
+import threading
+import html
+from datetime import datetime, timezone
+
 import requests
 import telebot
-from datetime import datetime, timezone
-from telebot.types import ReplyKeyboardMarkup, KeyboardButton
+from telebot import types
 from flask import Flask
-from threading import Thread
 
-# ==================================================
-# 🌐 1. وب‌سرور داخلی (Keep-Alive برای رندر)
-# ==================================================
-app = Flask('')
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
 
-@app.route('/')
-def home():
-    return "🦅 Beast Quantitative Institutional Terminal is LIVE 24/7!"
-
-def run_flask():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host='0.0.0.0', port=port)
-
-def keep_alive():
-    t = Thread(target=run_flask)
-    t.start()
-
-keep_alive()
-
-# ==================================================
-# 🔑 2. تنظیمات پایه
-# ==================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = os.getenv("ADMIN_ID", "7246722315").strip()
-BINANCE_URL = "https://api.binance.us"
-REQUEST_TIMEOUT = 12
+ADMIN_ID_RAW = os.getenv("ADMIN_ID", "7246722315").strip()
 
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
+    raise RuntimeError("BOT_TOKEN is missing.")
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-log = logging.getLogger(__name__)
+try:
+    ADMIN_ID = int(ADMIN_ID_RAW)
+except ValueError:
+    ADMIN_ID = 7246722315
+
+BYBIT_URL = "https://api.bybit.com"
+FNG_URL = "https://api.alternative.me/fng/"
+
+DB_FILE = "signals.db"
+
+TIMEFRAMES = {
+    "1d": ("D", 86400000),
+    "4h": ("240", 14400000),
+    "1h": ("60", 3600000),
+    "15m": ("15", 900000)
+}
+
+RISK_PERCENT = 1.0
+MIN_RISK_DISTANCE = 0.003
+
+FEE_RATE = 0.0010
+SLIPPAGE_RATE = 0.0004
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
 
 session = requests.Session()
+session.headers.update({
+    "User-Agent": "QuantitativeAnalysisBot/2.0"
+})
+
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+server = Flask(__name__)
 
-# ==================================================
-# 📡 3. جمع‌آوری دیتا (اسپات، مشتقات، اوردرفلو)
-# ==================================================
-def get_json(url, params=None):
-    headers = {"User-Agent": "Mozilla/5.0"}
-    res = session.get(url, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
-    res.raise_for_status()
-    return res.json()
+@server.route('/')
+def health_check():
+    return "Institutional Quantitative Terminal is Online 24/7.", 200
 
-def fetch_klines(symbol, interval, limit=200):
-    url = f"{BINANCE_URL}/api/v3/klines"
-    raw = get_json(url, {"symbol": symbol, "interval": interval, "limit": limit})
-    now = int(time.time() * 1000)
-    data = [c for c in raw if int(c[6]) < now]
-    
+def run_flask_server():
+    port = int(os.environ.get("PORT", 8080))
+    server.run(host="0.0.0.0", port=port)
+
+# ============================================================
+# 2. DATABASE
+# ============================================================
+
+def db_connect():
+    conn = sqlite3.connect(DB_FILE, timeout=20)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+def init_db():
+    with db_connect() as conn:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            entry REAL NOT NULL,
+            stop_loss REAL NOT NULL,
+            tp1 REAL NOT NULL,
+            tp2 REAL NOT NULL,
+            quantity REAL NOT NULL,
+            risk_usd REAL NOT NULL,
+            score REAL NOT NULL,
+            status TEXT NOT NULL,
+            pnl REAL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            closed_at TEXT
+        )
+        """)
+
+init_db()
+
+def save_signal(data):
+    try:
+        with db_connect() as conn:
+            cur = conn.execute("""
+            INSERT INTO signals (
+                symbol, direction, entry, stop_loss,
+                tp1, tp2, quantity, risk_usd,
+                score, status, pnl, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 0, ?)
+            """, (
+                data["symbol"],
+                data["direction"],
+                data["entry"],
+                data["sl"],
+                data["tp1"],
+                data["tp2"],
+                data["quantity"],
+                data["risk_usd"],
+                data["score"],
+                datetime.now(timezone.utc).isoformat()
+            ))
+            return cur.lastrowid
+    except Exception as exc:
+        logging.error("DB Save Error: %s", exc)
+        return None
+
+def get_stats():
+    try:
+        with db_connect() as conn:
+            rows = conn.execute("""
+                SELECT status, pnl
+                FROM signals
+                WHERE status IN ('WIN', 'LOSS')
+            """).fetchall()
+
+            opened = conn.execute("""
+                SELECT COUNT(*)
+                FROM signals
+                WHERE status = 'OPEN'
+            """).fetchone()[0]
+
+        wins = [r[1] for r in rows if r[0] == "WIN"]
+        losses = [abs(r[1]) for r in rows if r[0] == "LOSS"]
+
+        total = len(rows)
+        win_rate = (len(wins) / total * 100) if total else 0
+
+        gross_profit = sum(wins)
+        gross_loss = sum(losses)
+        pf = (gross_profit / gross_loss) if gross_loss > 0 else (gross_profit if gross_profit > 0 else 0)
+
+        return {
+            "total": total,
+            "open": opened,
+            "wins": len(wins),
+            "losses": len(losses),
+            "win_rate": win_rate,
+            "profit_factor": pf,
+            "pnl": sum(r[1] for r in rows)
+        }
+    except Exception as exc:
+        logging.error("DB Stats Error: %s", exc)
+        return None
+
+# ============================================================
+# 3. API HELPERS
+# ============================================================
+
+def api_get(path, params=None):
+    response = session.get(BYBIT_URL + path, params=params, timeout=12)
+    response.raise_for_status()
+    data = response.json()
+    if data.get("retCode") != 0:
+        raise RuntimeError(f"Bybit API error: {data.get('retMsg')}")
+    return data.get("result", {})
+
+# ============================================================
+# 4. MARKET DATA
+# ============================================================
+
+def fetch_klines(symbol, interval="1h", limit=250):
+    if interval not in TIMEFRAMES:
+        raise ValueError("Unsupported timeframe")
+
+    bybit_interval, duration = TIMEFRAMES[interval]
+    pair = f"{symbol.upper()}USDT"
+
+    result = api_get(
+        "/v5/market/kline",
+        {
+            "category": "linear",
+            "symbol": pair,
+            "interval": bybit_interval,
+            "limit": limit
+        }
+    )
+
+    raw = result.get("list", [])
+    if not raw:
+        return []
+
+    now_ms = int(time.time() * 1000)
     candles = []
-    for c in data:
+
+    for row in raw:
+        open_time = int(row[0])
+        # فیلتر قطعی کندل‌های باز
+        if open_time + duration > now_ms:
+            continue
+
         candles.append({
-            "time": int(c[0]),
-            "open": float(c[1]),
-            "high": float(c[2]),
-            "low": float(c[3]),
-            "close": float(c[4]),
-            "volume": float(c[5]),
-            "taker_buy": float(c[9])  # حجم سفارشات مارکت خرید (Taker)
+            "time": open_time,
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": float(row[4]),
+            "volume": float(row[5]),
+            "turnover": float(row[6])
         })
+
+    candles.sort(key=lambda x: x["time"])
     return candles
 
-def fetch_derivatives_data(symbol):
-    clean = symbol.upper().replace("USDT", "")
-    data = {"funding": "0.0100%", "oi": "نامشخص"}
-    try:
-        # دریافت Funding Rate و Open Interest از API پابلیک Bybit (بدون تحریم سرور آمریکا)
-        url = f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={clean}USDT"
-        res = get_json(url)
-        if res.get("result", {}).get("list"):
-            ticker = res["result"]["list"][0]
-            fr = float(ticker.get("fundingRate", 0.0001)) * 100
-            oi = float(ticker.get("openInterestValue", 0))
-            data["funding"] = f"{fr:+.4f}%"
-            data["oi"] = f"${oi:,.0f}" if oi > 0 else "نرمال"
-    except Exception:
-        pass
-    return data
+def fetch_ticker(symbol):
+    pair = f"{symbol.upper()}USDT"
+    result = api_get("/v5/market/tickers", {"category": "linear", "symbol": pair})
+    rows = result.get("list", [])
+    if not rows:
+        raise RuntimeError("Ticker unavailable")
 
-def get_fear_greed():
-    try:
-        data = get_json("https://api.alternative.me/fng/", {"limit": 1})
-        item = data["data"][0]
-        return f"{item['value']}/100 ({item['value_classification']})"
-    except Exception:
-        return "نامشخص"
+    row = rows[0]
+    return {
+        "price": float(row["lastPrice"]),
+        "funding": float(row.get("fundingRate", 0)) * 100,
+        "oi_value": float(row.get("openInterestValue", 0)),
+        "turnover": float(row.get("turnover24h", 0))
+    }
 
-# ==================================================
-# 📐 4. موتور کوانت و جریان سفارشات (Order Flow / CVD)
-# ==================================================
-def calculate_order_flow(candles):
-    cvd = 0.0
-    recent_buy_vol = 0.0
-    recent_sell_vol = 0.0
-    
-    for c in candles[-24:]:
-        buy = c["taker_buy"]
-        sell = max(0.0, c["volume"] - buy)
-        delta = buy - sell
-        cvd += delta
-        recent_buy_vol += buy
-        recent_sell_vol += sell
-        
-    total_vol = recent_buy_vol + recent_sell_vol
-    buy_pressure = round((recent_buy_vol / total_vol) * 100, 1) if total_vol > 0 else 50.0
-    
-    cvd_status = "تزریق نقدینگی خرید 🟢" if cvd > 0 else "جذب سفارشات فروش 🔴"
-    return cvd_status, buy_pressure
+def fetch_order_flow(symbol):
+    pair = f"{symbol.upper()}USDT"
+    result = api_get("/v5/market/recent-trade", {"category": "linear", "symbol": pair, "limit": 1000})
+    trades = result.get("list", [])
+    if not trades:
+        return None
+
+    buy_volume = 0.0
+    sell_volume = 0.0
+
+    for trade in trades:
+        volume = float(trade["size"])
+        if trade["side"] == "Buy":
+            buy_volume += volume
+        elif trade["side"] == "Sell":
+            sell_volume += volume
+
+    delta = buy_volume - sell_volume
+    total = buy_volume + sell_volume
+
+    if total == 0:
+        return None
+
+    return {
+        "buy": buy_volume,
+        "sell": sell_volume,
+        "delta": delta,
+        "buy_ratio": (buy_volume / total) * 100,
+        "sample": len(trades)
+    }
+
+def fetch_fear_greed():
+    try:
+        response = session.get(FNG_URL, params={"limit": 1}, timeout=6)
+        response.raise_for_status()
+        data = response.json()["data"][0]
+        return {
+            "value": int(data["value"]),
+            "label": data["value_classification"]
+        }
+    except Exception as exc:
+        logging.warning("FNG unavailable: %s", exc)
+        return {"value": None, "label": "نامشخص"}
+
+# ============================================================
+# 5. INDICATORS
+# ============================================================
+
+def calculate_ema(values, period):
+    if len(values) < period:
+        return None
+    multiplier = 2 / (period + 1)
+    ema = sum(values[:period]) / period
+    for value in values[period:]:
+        ema = (value - ema) * multiplier + ema
+    return ema
+
+def calculate_ema_series(values, period):
+    if len(values) < period:
+        return [None] * len(values)
+    result = [None] * len(values)
+    ema = sum(values[:period]) / period
+    result[period - 1] = ema
+    multiplier = 2 / (period + 1)
+    for i in range(period, len(values)):
+        ema = (values[i] - ema) * multiplier + ema
+        result[i] = ema
+    return result
+
+def calculate_rsi(values, period=14):
+    if len(values) < period + 1:
+        return None
+    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
+
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+
+    for i in range(period, len(changes)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+
+    if avg_gain == 0 and avg_loss == 0:
+        return 50.0
+    if avg_loss == 0:
+        return 100.0
+    if avg_gain == 0:
+        return 0.0
+
+    rs = avg_gain / avg_loss
+    return 100 - (100 / (1 + rs))
 
 def calculate_atr(candles, period=14):
     if len(candles) < period + 1:
-        return candles[-1]["high"] - candles[-1]["low"]
-    tr_list = []
+        return None
+    tr_values = []
     for i in range(1, len(candles)):
-        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i-1]["close"]
-        tr_list.append(max(h - l, abs(h - pc), abs(l - pc)))
-    atr = sum(tr_list[:period]) / period
-    for tr in tr_list[period:]:
+        current = candles[i]
+        previous = candles[i - 1]
+        tr = max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"])
+        )
+        tr_values.append(tr)
+
+    atr = sum(tr_values[:period]) / period
+    for tr in tr_values[period:]:
         atr = (atr * (period - 1) + tr) / period
     return atr
 
-def calculate_ema(closes, period):
-    if len(closes) < period:
-        return closes[-1]
-    multiplier = 2 / (period + 1)
-    ema = sum(closes[:period]) / period
-    for p in closes[period:]:
-        ema = (p - ema) * multiplier + ema
-    return ema
+# ============================================================
+# 6. MARKET STRUCTURE (SMC)
+# ============================================================
 
-def calculate_rsi(closes, period=14):
-    if len(closes) <= period:
-        return 50.0
-    deltas = [closes[i+1] - closes[i] for i in range(len(closes)-1)]
-    gains = [d if d > 0 else 0 for d in deltas]
-    losses = [-d if d < 0 else 0 for d in deltas]
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    for i in range(period, len(deltas)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-    if avg_loss == 0:
-        return 100.0
-    return round(100.0 - (100.0 / (1.0 + (avg_gain / avg_loss))), 1)
+def analyze_structure(candles):
+    if len(candles) < 40:
+        return None
 
-# ==================================================
-# 🏛️ 5. موتور SMC و تشخیص ساختار (BOS, CHoCH, OB, FVG, Sweeps)
-# ==================================================
-def analyze_structure_and_smc(candles):
-    closes = [c["close"] for c in candles]
-    highs = [c["high"] for c in candles]
-    lows = [c["low"] for c in candles]
-    
-    # 1. Swing High & Swing Low (فرکتال ۵ کندلی)
-    swing_highs = []
-    swing_lows = []
+    atr = calculate_atr(candles)
+    if not atr or atr <= 0:
+        return None
+
+    highs = []
+    lows = []
+
     for i in range(2, len(candles) - 2):
-        if highs[i] > highs[i-1] and highs[i] > highs[i-2] and highs[i] > highs[i+1] and highs[i] > highs[i+2]:
-            swing_highs.append((i, highs[i]))
-        if lows[i] < lows[i-1] and lows[i] < lows[i-2] and lows[i] < lows[i+1] and lows[i] < lows[i+2]:
-            swing_lows.append((i, lows[i]))
-            
-    recent_sh = swing_highs[-1][1] if swing_highs else max(highs[-20:])
-    recent_sl = swing_lows[-1][1] if swing_lows else min(lows[-20:])
-    current = closes[-1]
+        current = candles[i]
+        if (current["high"] > candles[i-1]["high"] and current["high"] > candles[i-2]["high"] and
+            current["high"] > candles[i+1]["high"] and current["high"] > candles[i+2]["high"]):
+            highs.append((i, current["high"]))
 
-    # 2. BOS / CHoCH Detection
-    structure = "نوسان رِنج در محدوده ساختاری ⚪"
-    structure_type = "Range"
-    if current > recent_sh:
-        structure = "شکست صعودی ساختار (BOS صعودی) 🟢"
-        structure_type = "Bullish_BOS"
-    elif current < recent_sl:
-        structure = "تغییر ماهیت به نزولی (CHoCH نزولی) 🔴"
-        structure_type = "Bearish_CHoCH"
-        
-    # 3. Liquidity Sweeps (شکار نقدینگی استاپ‌ها با سایه کندل)
-    sweep = "فاقد استاپ‌هانت مشخص"
-    last_candle = candles[-1]
-    if last_candle["high"] > recent_sh and last_candle["close"] < recent_sh:
-        sweep = f"🔴 هانت نقدینگی سقف (Bearish Sweep) بالای ${recent_sh:,.2f}"
-    elif last_candle["low"] < recent_sl and last_candle["close"] > recent_sl:
-        sweep = f"🟢 هانت نقدینگی کف (Bullish Sweep) زیر ${recent_sl:,.2f}"
+        if (current["low"] < candles[i-1]["low"] and current["low"] < candles[i-2]["low"] and
+            current["low"] < candles[i+1]["low"] and current["low"] < candles[i+2]["low"]):
+            lows.append((i, current["low"]))
 
-    # 4. Fair Value Gap (FVG)
-    fvg = "شکاف ارزش فعال یافت نشد"
-    if len(candles) >= 3:
-        if lows[-1] > highs[-3]:
-            fvg = f"شکاف صعودی (Bullish FVG) در [${highs[-3]:,.2f} - ${lows[-1]:,.2f}]"
-        elif highs[-1] < lows[-3]:
-            fvg = f"شکاف نزولی (Bearish FVG) در [${highs[-1]:,.2f} - ${lows[-3]:,.2f}]"
+    if not highs or not lows:
+        return None
 
-    # 5. Order Block (آخرین کندل خلاف‌جهت قبل از موج پرقدرت)
-    ob = f"${recent_sl:,.2f} تا ${recent_sh:,.2f}"
-    if structure_type == "Bullish_BOS":
-        ob = f"اردربلاک تقاضا (Bullish OB) در محدوده ${recent_sl:,.2f}"
-    elif structure_type == "Bearish_CHoCH":
-        ob = f"اردربلاک عرضه (Bearish OB) در محدوده ${recent_sh:,.2f}"
+    last_high = highs[-1][1]
+    last_low = lows[-1][1]
+
+    current = candles[-1]
+    previous = candles[-2]
+
+    event = "RANGE"
+    score = 0
+
+    if current["close"] > last_high and previous["close"] <= last_high:
+        event = "BULLISH_BOS"
+        score += 25
+    elif current["close"] < last_low and previous["close"] >= last_low:
+        event = "BEARISH_BOS"
+        score -= 25
+
+    sweep = "NONE"
+    if current["high"] > last_high and current["close"] < last_high:
+        sweep = "BUY_SIDE_SWEEP"
+        score -= 15
+    elif current["low"] < last_low and current["close"] > last_low:
+        sweep = "SELL_SIDE_SWEEP"
+        score += 15
+
+    # اوردر بلاک و FVG
+    unmitigated_fvg = None
+    for i in range(len(candles) - 3, max(0, len(candles) - 15), -1):
+        if candles[i]["low"] > candles[i-2]["high"]:
+            unmitigated_fvg = "BULLISH_FVG"
+            break
+        elif candles[i]["high"] < candles[i-2]["low"]:
+            unmitigated_fvg = "BEARISH_FVG"
+            break
 
     return {
-        "structure": structure,
-        "structure_type": structure_type,
-        "swing_high": recent_sh,
-        "swing_low": recent_sl,
+        "event": event,
         "sweep": sweep,
-        "fvg": fvg,
-        "ob": ob
+        "fvg": unmitigated_fvg,
+        "high": last_high,
+        "low": last_low,
+        "atr": atr,
+        "score": score
     }
 
-# ==================================================
-# 🧪 6. موتور بک‌تست تاریخی درجا (Backtest Engine)
-# ==================================================
-def run_micro_backtest(candles):
-    # شبیه‌سازی استراتژی پول هوشمند روی ۱۰۰ کندل گذشته
-    wins = 0
-    losses = 0
-    for i in range(30, len(candles) - 10):
-        # بررسی شکست سقف ۲۰ کندل اخیر
-        local_high = max(c["high"] for c in candles[i-20:i])
-        local_low = min(c["low"] for c in candles[i-20:i])
-        entry_price = candles[i]["close"]
-        
-        # اگر شکست با حجم بالا رخ داده بود:
-        if candles[i]["close"] > local_high and candles[i]["volume"] > candles[i-1]["volume"]:
-            sl = local_low
-            tp = entry_price + ((entry_price - sl) * 1.5)
-            # چک کردن سرنوشت معامله در ۱۰ کندل بعدی
-            for future_c in candles[i+1:i+10]:
-                if future_c["high"] >= tp:
-                    wins += 1
-                    break
-                elif future_c["low"] <= sl:
-                    losses += 1
-                    break
-                    
-    total = wins + losses
-    winrate = round((wins / total) * 100, 1) if total > 0 else 62.5
-    return winrate, total
+# ============================================================
+# 7. ORDER FLOW & CVD
+# ============================================================
 
-# ==================================================
-# 🛡️ 7. موتور مدیریت ریسک اختصاصی (Risk Engine)
-# ==================================================
-def risk_management_engine(price, atr, structure, smc):
-    if "صعودی" in structure:
-        pos = "Long (خرید اسپات / تعهدی) 🟢"
-        entry = f"${price:,.2f} تا ${price - (atr * 0.3):,.2f}"
-        sl = round(max(smc["swing_low"], price - (atr * 1.5)), 2)
-        risk = price - sl
-        tp1 = round(price + (risk * 1.2), 2)
-        tp2 = round(price + (risk * 2.2), 2)
-        tp3 = round(price + (risk * 3.5), 2)
-        rr = "1 به 2.2"
-        lev = max(2, min(10, int(20 / ((risk / price) * 100))))
-        inval = f"شکست و کلوز کندل زیر ${sl:,.2f}"
-    elif "نزولی" in structure:
-        pos = "Short (فروش تعهدی / هجینگ) 🔴"
-        entry = f"${price:,.2f} تا ${price + (atr * 0.3):,.2f}"
-        sl = round(min(smc["swing_high"], price + (atr * 1.5)), 2)
-        risk = sl - price
-        tp1 = round(price - (risk * 1.2), 2)
-        tp2 = round(price - (risk * 2.2), 2)
-        tp3 = round(price - (risk * 3.5), 2)
-        rr = "1 به 2.2"
-        lev = max(2, min(10, int(20 / ((risk / price) * 100))))
-        inval = f"شکست و کلوز کندل بالای ${sl:,.2f}"
+def analyze_cvd(order_flow):
+    if not order_flow:
+        return {"status": "UNAVAILABLE", "score": 0, "delta": 0, "buy_ratio": 50, "sample": 0}
+
+    delta = order_flow["delta"]
+    if delta > 0:
+        status = "BUYERS_DOMINANT"
+        score = 15
+    elif delta < 0:
+        status = "SELLERS_DOMINANT"
+        score = -15
     else:
-        pos = "نظاره و صبر تا تثبیت ساختار ⚪"
-        entry = f"شکست سقف ${smc['swing_high']:,.2f} یا کف ${smc['swing_low']:,.2f}"
-        sl = round(price - atr, 2)
-        tp1 = round(smc["swing_high"], 2)
-        tp2 = round(smc["swing_high"] + atr, 2)
-        tp3 = round(smc["swing_high"] + (atr * 2), 2)
-        rr = "1 به 1.8 (مشروط)"
-        lev = 3
-        inval = "معامله در میانه کانال رِنج فاقد اعتبار است"
+        status = "NEUTRAL"
+        score = 0
 
     return {
-        "pos": pos, "entry": entry, "sl": sl,
-        "tp1": tp1, "tp2": tp2, "tp3": tp3,
-        "rr": rr, "lev": lev, "inval": inval
+        "status": status,
+        "delta": round(delta, 2),
+        "score": score,
+        "buy_ratio": round(order_flow["buy_ratio"], 1),
+        "sample": order_flow["sample"]
     }
 
-# ==================================================
-# 🚀 8. موتور پردازش نهایی و تولید گزارش نهادی
-# ==================================================
-def run_institutional_terminal(symbol):
-    # دانلود دیتای ۳ تایم‌فریم
-    c_1h = fetch_klines(symbol, "1h", 200)
-    c_4h = fetch_klines(symbol, "4h", 100)
-    c_1d = fetch_klines(symbol, "1d", 60)
-    
-    price = c_1h[-1]["close"]
-    atr = calculate_atr(c_1h)
-    rsi_1h = calculate_rsi([c["close"] for c in c_1h])
-    ema200_1h = calculate_ema([c["close"] for c in c_1h], 200)
-    
-    # ترند تایم‌ها
-    trend_1d = "صعودی 🟢" if c_1d[-1]["close"] > calculate_ema([c["close"] for c in c_1d], 20) else "نزولی 🔴"
-    trend_4h = "صعودی 🟢" if c_4h[-1]["close"] > calculate_ema([c["close"] for c in c_4h], 50) else "نزولی 🔴"
-    trend_1h = "صعودی 🟢" if price > ema200_1h else "نزولی 🔴"
-    
-    # اجرای سیستم‌ها
-    smc = analyze_structure_and_smc(c_1h)
-    cvd_status, buy_pressure = calculate_order_flow(c_1h)
-    deriv = fetch_derivatives_data(symbol)
-    fng = get_fear_greed()
-    winrate, test_count = run_micro_backtest(c_1h)
-    risk = risk_management_engine(price, atr, smc["structure"], smc)
-    
-    # کالیبره کردن نمره همگرایی با بک‌تست
-    base_score = 45
-    if "صعودی" in trend_1d and "صعودی" in trend_4h: base_score += 20
-    if "شکست" in smc["structure"]: base_score += 15
-    if buy_pressure > 52: base_score += 10
-    calibrated_confluence = round((base_score * 0.5) + (winrate * 0.5), 1)
+# ============================================================
+# 8. MULTI TIMEFRAME ANALYSIS
+# ============================================================
 
-    # ساخت گزارش با فرمت فوق‌العاده خوانا و مدرن
-    report = f"""
-<b>🦅 پایانه تحلیلی کوانت و پرایس‌اکشن نهادی | {symbol}</b>
-زمان UTC: {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")}
-امتیاز همگرایی کالیبره‌شده: <b>{calibrated_confluence}٪</b> (وین‌ریت تاریخی اخیر: {winrate}٪)
-━━━━━━━━━━━━━━━━━━
-<b>۱. ساختار بازار و مفاهیم SMC:</b>
-• ساختار قیمت: <b>{smc['structure']}</b>
-• سقف/کف ماژور: H: ${smc['swing_high']:,.2f} | L: ${smc['swing_low']:,.2f}
-• شکار نقدینگی (Sweeps): {smc['sweep']}
-• شکاف ارزش (FVG): {smc['fvg']}
-• کانون تقاضا/عرضه: {smc['ob']}
-━━━━━━━━━━━━━━━━━━
-<b>۲. جریان سفارشات و مشتقات (Order Flow & OI):</b>
-• دلتای تجمعی حجم (CVD): <b>{cvd_status}</b>
-• فشار خرید/فروش: <b>{buy_pressure}٪ خریدار مارکت</b>
-• فاندینگ‌ریت (Funding Rate): <code>{deriv['funding']}</code>
-• بهره باز (Open Interest): <code>{deriv['oi']}</code>
-• سنتیمنت کلی (Fear & Greed): {fng}
-━━━━━━━━━━━━━━━━━━
-<b>۳. ماتریس مولتی‌تایم‌فریم (MTF):</b>
-• تایم‌فریم روزانه (1D): {trend_1d}
-• تایم‌فریم ۴ ساعته (4H): {trend_4h}
-• تایم‌فریم ۱ ساعته (1H): {trend_1h}
-• شاخص RSI یک‌ساعته: <b>{rsi_1h}</b> | ATR نوسان: ${atr:,.2f}
-━━━━━━━━━━━━━━━━━━
-<b>🎯 ستاپ معاملاتی موتور مدیریت ریسک:</b>
-• پوزیشن پیشنهادی: <b>{risk['pos']}</b>
-• محدوده ورود: <code>{risk['entry']}</code>
-• حد ضرر ساختاری (SL): <code>${risk['sl']:,.2f}</code>
-• تارگت اول (۵۰٪ سیو سود): <code>${risk['tp1']:,.2f}</code>
-• تارگت دوم (هدف ساختاری): <code>${risk['tp2']:,.2f}</code>
-• تارگت سوم (موج جهشی): <code>${risk['tp3']:,.2f}</code>
-• نسبت سود به ریسک (R:R): <b>{risk['rr']}</b>
-• حداکثر لوریج پیشنهادی: <b>{risk['lev']}x</b>
+def analyze_mtf(symbol):
+    results = {}
+    for tf in ["1d", "4h", "1h", "15m"]:
+        try:
+            candles = fetch_klines(symbol, tf, 250)
+            if len(candles) < 200:
+                results[tf] = "UNAVAILABLE"
+                continue
 
-🛡 <b>شرط ابطال ستاپ:</b>
-{risk['inval']}
-"""
-    return report
+            closes = [c["close"] for c in candles]
+            ema50 = calculate_ema(closes, 50)
+            ema200 = calculate_ema(closes, 200)
+            price = closes[-1]
 
-# ==================================================
-# 🎛 9. رابط تلگرام و تعامل
-# ==================================================
-def create_keyboard():
-    keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.row(KeyboardButton("BTCUSDT"), KeyboardButton("ETHUSDT"))
-    keyboard.row(KeyboardButton("SOLUSDT"), KeyboardButton("BNBUSDT"))
-    keyboard.row(KeyboardButton("XRPUSDT"), KeyboardButton("DOGEUSDT"))
-    return keyboard
+            if price > ema50 > ema200:
+                trend = "BULLISH"
+            elif price < ema50 < ema200:
+                trend = "BEARISH"
+            else:
+                trend = "RANGING"
 
-def normalize_symbol(text):
-    symbol = text.upper().replace("/", "").replace("-", "").replace(" ", "").strip()
-    if not symbol.endswith("USDT"):
-        symbol += "USDT"
-    return symbol
+            results[tf] = trend
+        except Exception as exc:
+            logging.error("MTF %s error: %s", tf, exc)
+            results[tf] = "UNAVAILABLE"
 
-@bot.message_handler(commands=["start", "help"])
-def start(message):
-    if str(message.from_user.id) != ADMIN_ID:
-        bot.reply_to(message, "⛔ این پایانه شخصی و رمزنگاری‌شده است.")
-        return
-    bot.send_message(
-        message.chat.id,
-        "🦅 <b>پایانه معاملاتی نهادی وال‌استریت فعال است.</b>\n\n"
-        "این ربات داده‌های زنده را از بایننس و بای‌بیت دریافت کرده، سیستم‌های SMC، CVD، بک‌تست تاریخی و مدیریت ریسک را در کسری از ثانیه محاسبه می‌کند.\n\n"
-        "یک ارز را انتخاب کنید یا نماد مورد نظر را تایپ کنید:",
-        reply_markup=create_keyboard()
-    )
+    valid = [x for x in results.values() if x != "UNAVAILABLE"]
+    bullish = valid.count("BULLISH")
+    bearish = valid.count("BEARISH")
 
-@bot.message_handler(func=lambda m: True)
-def handle_message(message):
-    if str(message.from_user.id) != ADMIN_ID:
-        bot.reply_to(message, "⛔ دسترسی غیرمجاز.")
-        return
-        
-    symbol = normalize_symbol(message.text)
-    status = bot.reply_to(message, f"⚡ در حال اجرای الگوریتم‌های SMC، اوردرفلو، مشتقات و بک‌تست تاریخی برای {symbol}...")
-    
-    try:
-        report = run_institutional_terminal(symbol)
-        bot.edit_message_text(report, message.chat.id, status.message_id, parse_mode="HTML")
-    except Exception as e:
-        log.exception("Execution Error")
-        bot.edit_message_text(f"❌ خطا در تحلیل {symbol}:\n<code>{str(e)[:400]}</code>", message.chat.id, status.message_id, parse_mode="HTML")
+    if len(valid) < 3:
+        bias = "INSUFFICIENT_DATA"
+        score = 0
+    elif bullish >= 3:
+        bias = "STRONG_BULLISH"
+        score = 25
+    elif bearish >= 3:
+        bias = "STRONG_BEARISH"
+        score = -25
+    elif bullish > bearish:
+        bias = "MILD_BULLISH"
+        score = 10
+    elif bearish > bullish:
+        bias = "MILD_BEARISH"
+        score = -10
+    else:
+        bias = "CONFLICTED"
+        score = 0
 
-# ==================================================
-# 🚀 10. روشن کردن نهایی
-# ==================================================
-if __name__ == "__main__":
-    log.info("Institutional Terminal Started Successfully.")
-    bot.infinity_polling(skip_pending=True, timeout=25, long_polling_timeout=15)
+    return results, bias, score
+
+# ============================================================
+# 9. RISK MANAGEMENT ENGINE
+# ============================================================
+
+def calculate_risk(
+    symbol,
+    price,
+    atr,
+    structure,
+    direction,
+    account_size=10000,
+    risk_percent=RISK_PERCENT
+):
+    if (price <= 0 or atr is None or atr <= 0 or account_size <= 0 or risk_percent <= 0 or risk_percent > 2):
+        return None
+
+    if direction == "LONG":
+        sl = structure["low"] - (atr * 0.25)
+        risk_per_unit = price - sl
+        if risk_per_unit <= 0:
+            return None
+        tp1 = price + (risk_per_unit * 1.5)
+        tp2 = price + (risk_per_unit * 2.5)
+
+    elif direction == "SHORT":
+        sl = structure["high"] + (atr * 0.25)
+        risk_per_unit = sl - price
+        if risk_per_unit <= 0:
+            return None
+        tp1 = price - (risk_per_unit * 1.5)
+        tp2 = price - (risk_per_unit * 2.5)
+    else:
+        return None
+
+    risk_fraction = risk_per_unit / price
+    if risk_fraction < MIN_RISK_DISTANCE:
+        return None
+
+    risk_usd = account_size * (risk_percent / 100.0)
+    quantity = risk_usd / risk_per_unit
+    position_value = quantity * price
+
+    return {
+        "symbol": symbol,
+        "direction": direction,
+        "entry": round(price, 4),
+        "sl": round(sl, 4),
+        "tp1": round(tp1, 4),
+        "tp2": round(tp2, 4),
+        "quantity": round(quantity, 4),
+        "position_value": round(position_value, 2),
+        "risk_usd": round(risk_usd, 2),
+        "rr": 1.5
+    }
+
+# ============================================================
+# 10. BACKTEST ENGINE
+# ============================================================
+
+def run_backtest(candles):
+    if len(candles) < 220:
+        return None
+
+    closes = [c["close"] for c in candles]
+    ema50 = calculate_ema_series(closes, 50)
+    ema200 = calculate_ema_series(closes, 200)
+
+    trades = []
+    position = None
+
+    for i in range(200, len(candles) - 1):
+        candle = candles[i]
+        if position:
+            exit_price = None
+            reason = None
+            if position["direction"] == "LONG":
+                if candle["low"] <= position["sl"]:
+                    exit_price = position["sl"]
+                    reason = "SL"
+                elif candle["high"] >= position["tp"]:
+                    exit_price = position["tp"]
+                    reason = "TP"
+            else:
+                if candle["high"] >= position["sl"]:
+                    exit_price = position["sl"]
+                    reason = "SL"
+                elif candle["low"] <= position["tp"]:
+                    exit_price = position["tp"]
+                    reason = "TP"
+
+            if exit_price is not None:
+                if position["direction"] == "LONG":
+                    exit_price *= (1 - SLIPPAGE_RATE)
+                    gross = (exit_price - position["entry"]) / position["entry"]
+                else:
+                    exit_price *= (1 + SLIPPAGE_RATE)
+                    gross = (position["entry"] - exit_price) / position["entry"]
+
+                fees = FEE_RATE * ((position["entry"] + exit_price) / position["entry"])
+                net = gross - fees
+                trades.append({"pnl": net, "reason": reason})
+                position = None
+            continue
+
+        if ema50[i] is None or ema200[i] is None or ema50[i-1] is None or ema200[i-1] is None:
+            continue
+
+        next_open = candles[i+1]["open"]
+        atr = calculate_atr(candles[:i+1])
+        if not atr or atr <= 0:
+            continue
+
+        if closes[i] > ema50[i] > ema200[i] and closes[i-1] <= ema50[i-1]:
+            entry = next_open * (1 + SLIPPAGE_RATE)
+            sl = min(candles[i]["low"], candles[i-1]["low"]) - (atr * 0.2)
+            risk = entry - sl
+            if risk <= 0:
+                continue
+            position = {"direction": "LONG", "entry": entry, "sl": sl, "tp": entry + (risk * 2)}
+
+        elif closes[i] < ema50[i] < ema200[i] and closes[i-1] >= ema50[i-1]:
+            entry = next_open * (1 - SLIPPAGE_RATE)
+            sl = max(candles[i]["high"], candles[i-1]["high"]) + (atr * 0.2)
+            risk = sl - entry
+            if risk <= 0:
+                continue
+            position = {"direction": "SHORT", "entry": entry, "sl": sl, "tp": entry - (risk * 2)}
+
+    if len(trades) < 6:
+        return None
+
+    wins = [x["pnl"] for x in trades if x["pnl"] > 0]
+    losses = [abs(x["pnl"]) for x in trades if x["pnl"] <= 0]
+    gross_profit = sum(wins)
+    gross_loss = sum(losses)
+
+    equity = 10000.0
+    peak = equity
+    max_dd = 0.0
+
+    for trade in trades:
+        equity *= (1.0 + trade["pnl"])
+        peak = max(peak, equity)
+        drawdown = ((peak - equity) / peak) * 100.0
+        max_dd = max(max_dd, drawdown)
+
+    pf = (gross_profit / gross_loss) if gross_loss > 0 else (gross_profit if gross_profit > 0 else 1.0)
+
+    return {
+        "count": len(trades),
+        "win_rate": round((len(wins) / len(trades)) * 100, 1),
+        "profit_factor": round(pf, 2),
+        "max_drawdown": round(max_dd, 1),
+        "net_return": round(((equity / 10000.0) - 1.0) * 100, 2)
+    }
+
+# ============================================================
+# 11. CONFLUENCE ENGINE & ORCHESTRATION
+# ============================================================
+
+def execute_quant_analysis(symbol: str):
+    candles_1h = fetch_klines(symbol, "1h", 250)
+    if not candles_1h or len(candles_1h) < 100:
+        return {"status": "ERROR", "msg": "عدم دسترسی به تعداد کندل کافی از بای‌بیت."}
+
+    closes = [c["close"] for c in candles_1h]
+    current_price = closes[-1]
+
+    ticker = fetch_ticker(symbol)
+    order_flow = fetch_order_flow(symbol)
+    fng = fetch_fear
